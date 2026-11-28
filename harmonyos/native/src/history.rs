@@ -1,7 +1,9 @@
 //! Consume the recent conversation snapshot sent by the primary device.
 
 use super::recent::{CachedHistory, ContactName, GroupDelivery};
-use super::{Message, RecentChat, message_preview, quoted_text, supported_chat};
+use super::{
+    GroupInfo, GroupMember, Message, RecentChat, message_preview, quoted_text, supported_chat,
+};
 use std::collections::{BTreeMap, BTreeSet};
 use whatsapp_rust::prelude::{Jid, wa};
 use whatsapp_rust::wacore::types::events::LazyHistorySync;
@@ -47,6 +49,37 @@ impl RecentHistory {
             .filter(|name| !name.is_empty())
             .or(conversation.name)
             .unwrap_or_default();
+        if jid.is_group() && !conversation.participant.is_empty() {
+            let mut members = Vec::new();
+            for participant in &conversation.participant {
+                let Ok(id) = participant.user_jid.parse::<Jid>() else {
+                    continue;
+                };
+                if !(id.is_pn() || id.is_lid()) {
+                    continue;
+                }
+                let number = if id.is_pn() {
+                    format!("+{}", id.user_base())
+                } else {
+                    String::new()
+                };
+                use wa::group_participant::Rank;
+                members.push(GroupMember {
+                    id: id.to_non_ad_string(),
+                    name: number,
+                    admin: matches!(participant.rank, Some(Rank::ADMIN | Rank::SUPERADMIN)),
+                });
+            }
+            self.batch.groups.push(GroupInfo {
+                id: chat.clone(),
+                subject: title.clone(),
+                description: conversation.description.unwrap_or_default(),
+                total: members.len(),
+                members,
+                current: false,
+                from_messages: false,
+            });
+        }
         for entry in &conversation.messages {
             let Some(info) = entry.message.as_option() else {
                 continue;

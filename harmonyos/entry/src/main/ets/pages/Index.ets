@@ -141,6 +141,8 @@ interface GroupInfo {
   description: string;
   total: number;
   members: GroupMember[];
+  current: boolean;
+  from_messages: boolean;
 }
 
 interface Snapshot {
@@ -975,7 +977,9 @@ struct Index {
             Text('+' + this.selected.split('@')[0]).fontSize(16).fontColor(MUTED);
           } else if (this.selected.endsWith('@g.us')) {
             if (this.activeGroup !== null) {
-              Text(this.activeGroup.total.toString() + ' 位成员').fontSize(15).fontColor(MUTED);
+              Text(this.activeGroup.current ? this.activeGroup.total.toString() + ' 位成员'
+                : this.activeGroup.from_messages ? '已同步 ' + this.activeGroup.total.toString() + ' 位发言人'
+                : '已同步 ' + this.activeGroup.total.toString() + ' 位成员').fontSize(15).fontColor(MUTED);
               if (this.activeGroup.description.length > 0) {
                 Text(this.activeGroup.description).fontSize(15).fontColor(INK).textAlign(TextAlign.Center);
               }

@@ -1,6 +1,6 @@
 //! Encrypted chat summaries and independently pageable messages.
 
-use super::{Message, RecentChat, unlock_cipher};
+use super::{GroupInfo, Message, RecentChat, unlock_cipher};
 use diesel::connection::SimpleConnection;
 use diesel::prelude::*;
 use diesel::sql_types::{BigInt, Binary, Text};
@@ -20,6 +20,8 @@ pub(super) struct CachedHistory {
     pub names: Vec<ContactName>,
     #[serde(skip)]
     pub group_delivery: Vec<GroupDelivery>,
+    #[serde(skip)]
+    pub groups: Vec<GroupInfo>,
 }
 
 pub(super) struct GroupDelivery {
@@ -117,6 +119,11 @@ impl RecentArchive {
                  archived INTEGER NOT NULL,
                  changed_at INTEGER NOT NULL
              );
+             CREATE TABLE IF NOT EXISTS whatsaqq_group_profiles (
+                 chat TEXT PRIMARY KEY NOT NULL,
+                 payload BLOB NOT NULL,
+                 fresh INTEGER NOT NULL
+             );
              CREATE TABLE IF NOT EXISTS whatsaqq_contacts (
                  id TEXT PRIMARY KEY NOT NULL,
                  name TEXT NOT NULL,
@@ -153,6 +160,18 @@ impl RecentArchive {
         connection: &mut SqliteConnection,
         history: CachedHistory,
     ) -> Result<(), ArchiveError> {
+        for group in history.groups {
+            let payload = Zeroizing::new(serde_json::to_vec(&group)?);
+            diesel::sql_query(
+                "INSERT INTO whatsaqq_group_profiles VALUES (?, ?, ?)
+                 ON CONFLICT (chat) DO UPDATE SET payload = excluded.payload, fresh = excluded.fresh
+                 WHERE excluded.fresh >= fresh",
+            )
+            .bind::<Text, _>(&group.id)
+            .bind::<Binary, _>(payload.as_slice())
+            .bind::<BigInt, _>(i64::from(group.current))
+            .execute(connection)?;
+        }
         for receipt in history.group_delivery {
             diesel::sql_query(
                 "INSERT INTO whatsaqq_group_delivery VALUES (?, ?, ?, ?)
@@ -268,6 +287,24 @@ impl RecentArchive {
         .execute(connection)
     }
 
+    pub(super) fn group(&mut self, id: &str) -> Result<Option<GroupInfo>, ArchiveError> {
+        let row: Option<CacheRow> =
+            diesel::sql_query("SELECT payload FROM whatsaqq_group_profiles WHERE chat = ?")
+                .bind::<Text, _>(id)
+                .get_result(&mut self.connection)
+                .optional()?;
+        let Some(row) = row else {
+            return Ok(None);
+        };
+        let mut group: GroupInfo = serde_json::from_slice(&Zeroizing::new(row.payload))?;
+        for member in &mut group.members {
+            if let Some(name) = self.contact_name(&member.id)? {
+                member.name = name;
+            }
+        }
+        Ok(Some(group))
+    }
+
     pub(super) fn contact_name(&mut self, id: &str) -> QueryResult<Option<String>> {
         #[derive(diesel::QueryableByName)]
         struct Name {
@@ -345,6 +382,7 @@ impl RecentArchive {
                  DELETE FROM whatsaqq_delivery;
                  DELETE FROM whatsaqq_chat_archive;
                  DELETE FROM whatsaqq_group_delivery;
+                 DELETE FROM whatsaqq_group_profiles;
                  DELETE FROM whatsaqq_contacts;",
                 )?;
                 Ok(())
@@ -399,6 +437,7 @@ mod tests {
                     name: "Saved name".to_owned(),
                     saved: true,
                 }],
+                groups: Vec::new(),
                 group_delivery: vec![
                     GroupDelivery {
                         chat: group.to_owned(),

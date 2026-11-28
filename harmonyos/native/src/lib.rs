@@ -96,16 +96,19 @@ struct Avatar {
     url: String,
 }
 
-#[derive(Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 struct GroupInfo {
     id: String,
     subject: String,
     description: String,
     total: usize,
     members: Vec<GroupMember>,
+    current: bool,
+    #[serde(default)]
+    from_messages: bool,
 }
 
-#[derive(Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 struct GroupMember {
     id: String,
     name: String,
@@ -351,6 +354,8 @@ async fn load_chat(archive: ArchiveHandle, chat: String, older: bool) -> Option<
                 core.snapshot.view.clone_from(&chat);
                 core.snapshot.messages.clear();
                 core.snapshot.more_local = false;
+                core.snapshot.group_info = None;
+                core.snapshot.group_info_failed = false;
             } else if older {
                 core.page_size = core.page_size.saturating_add(PAGE_SIZE);
             }
@@ -559,16 +564,74 @@ fn fetch_group_info(client: &Arc<Client>, archive: ArchiveHandle, id: String) {
     let Ok(jid) = id.parse::<Jid>() else {
         return;
     };
-    if !jid.is_group() || !client.is_logged_in() {
-        update(|snapshot| snapshot.group_info_failed = true);
+    if !jid.is_group() {
         return;
     }
     update(|snapshot| {
-        snapshot.group_info = None;
         snapshot.group_info_failed = false;
     });
     let client = Arc::clone(client);
     tokio::spawn(async move {
+        let cache = Arc::clone(&archive);
+        let key = id.clone();
+        let cached = tokio::task::spawn_blocking(move || {
+            let mut archive = cache.lock().expect("recent archive");
+            archive.group(&key).ok().flatten()
+        })
+        .await
+        .ok()
+        .flatten();
+        let cached = cached.or_else(|| {
+            let core = CORE.lock().expect("session state");
+            if core.snapshot.view != id {
+                return None;
+            }
+            let mut speakers = BTreeMap::<String, String>::new();
+            for message in &core.snapshot.messages {
+                if !message.outgoing && !message.author.is_empty() {
+                    let name = speakers.entry(message.author.clone()).or_default();
+                    if !message.sender.trim().is_empty() {
+                        name.clone_from(&message.sender);
+                    }
+                }
+            }
+            if speakers.is_empty() {
+                return None;
+            }
+            let members = speakers
+                .into_iter()
+                .map(|(id, name)| GroupMember {
+                    id,
+                    name,
+                    admin: false,
+                })
+                .collect::<Vec<_>>();
+            Some(GroupInfo {
+                id: id.clone(),
+                subject: String::new(),
+                description: String::new(),
+                total: members.len(),
+                members,
+                current: false,
+                from_messages: true,
+            })
+        });
+        if let Some(mut cached) = cached {
+            cached.current = false;
+            update(|snapshot| {
+                if snapshot.view == id {
+                    snapshot.group_info = Some(cached);
+                }
+            });
+        }
+        if !client.is_logged_in() {
+            update(|snapshot| {
+                if snapshot.view == id {
+                    snapshot.group_info_failed = true;
+                }
+            });
+            return;
+        }
         let result = tokio::time::timeout(
             Duration::from_secs(12),
             client.groups().fetch_metadata(&jid),
@@ -612,13 +675,20 @@ fn fetch_group_info(client: &Arc<Client>, archive: ArchiveHandle, id: String) {
                     });
                 }
                 members.sort_by(|a, b| b.admin.cmp(&a.admin).then_with(|| a.name.cmp(&b.name)));
-                GroupInfo {
+                let group = GroupInfo {
                     id,
                     subject: metadata.subject.unwrap_or_default(),
                     description: metadata.description.unwrap_or_default(),
                     total,
                     members,
-                }
+                    current: true,
+                    from_messages: false,
+                };
+                let _ = archive.store(CachedHistory {
+                    groups: vec![group.clone()],
+                    ..CachedHistory::default()
+                });
+                group
             })
             .await
             .ok()
@@ -628,7 +698,9 @@ fn fetch_group_info(client: &Arc<Client>, archive: ArchiveHandle, id: String) {
         update(|snapshot| {
             if snapshot.view == id && !matches!(snapshot.status, "unlinked" | "stopping") {
                 snapshot.group_info_failed = group.is_none();
-                snapshot.group_info = group;
+                if group.is_some() {
+                    snapshot.group_info = group;
+                }
             }
         });
     });
