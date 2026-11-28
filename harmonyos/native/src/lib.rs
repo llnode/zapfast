@@ -4,7 +4,9 @@ mod history;
 mod recent;
 
 use diesel::{RunQueryDsl, SqliteConnection};
-use recent::{ArchiveHandle, CachedHistory, ChatSummary, RecentArchive};
+use recent::{
+    ArchiveHandle, CachedHistory, ChatSummary, ContactName, GroupDelivery, RecentArchive,
+};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{CStr, CString, c_char};
@@ -13,9 +15,12 @@ use std::path::Path;
 use std::sync::{Arc, Mutex, Once};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::sync::mpsc;
+use whatsapp_rust::client::Client;
 use whatsapp_rust::pair_code::PairCodeOptions;
 use whatsapp_rust::prelude::{Bot, Event, EventKind, Jid, MessageExt, wa};
 use whatsapp_rust::wacore::store::DevicePropsOverride;
+use whatsapp_rust::wacore::store::device::default_history_sync_config;
+use whatsapp_rust::wacore::types::presence::ReceiptType;
 use whatsapp_rust::wacore_binary::JidExt;
 use whatsapp_rust_sqlite_storage::{SqliteDatabase, SqliteDatabaseConfig};
 use zeroize::Zeroizing;
@@ -39,6 +44,12 @@ struct Message {
     quote: String,
     outgoing: bool,
     timestamp: i64,
+    #[serde(default)]
+    delivery: i64,
+    #[serde(default)]
+    group_delivered: i64,
+    #[serde(default)]
+    group_read: i64,
 }
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -46,6 +57,10 @@ struct RecentChat {
     id: String,
     title: String,
     timestamp: i64,
+    #[serde(default)]
+    archived: Option<bool>,
+    #[serde(default)]
+    archive_changed_at: i64,
 }
 
 #[derive(Serialize)]
@@ -66,6 +81,35 @@ struct Snapshot {
     view: String,
     more_local: bool,
     history_status: &'static str,
+    history_backfill: usize,
+    avatars: Vec<Avatar>,
+    account_name: String,
+    account_phone: String,
+    account_lid: String,
+    group_info: Option<GroupInfo>,
+    group_info_failed: bool,
+}
+
+#[derive(Serialize)]
+struct Avatar {
+    id: String,
+    url: String,
+}
+
+#[derive(Serialize)]
+struct GroupInfo {
+    id: String,
+    subject: String,
+    description: String,
+    total: usize,
+    members: Vec<GroupMember>,
+}
+
+#[derive(Serialize)]
+struct GroupMember {
+    id: String,
+    name: String,
+    admin: bool,
 }
 
 struct Core {
@@ -74,11 +118,15 @@ struct Core {
     page_size: i64,
     pending_history: BTreeMap<String, String>,
     prefetched_chats: BTreeSet<String>,
+    background_history: BTreeSet<String>,
+    avatar_pending: BTreeSet<String>,
 }
 
 enum Command {
     Send { chat: String, text: String },
     Load { chat: String, older: bool },
+    Avatar { target: String },
+    GroupInfo { chat: String },
     Stop,
 }
 
@@ -101,11 +149,20 @@ impl Core {
                 view: String::new(),
                 more_local: false,
                 history_status: "idle",
+                history_backfill: 0,
+                avatars: Vec::new(),
+                account_name: String::new(),
+                account_phone: String::new(),
+                account_lid: String::new(),
+                group_info: None,
+                group_info_failed: false,
             },
             sender: None,
             page_size: PAGE_SIZE,
             pending_history: BTreeMap::new(),
             prefetched_chats: BTreeSet::new(),
+            background_history: BTreeSet::new(),
+            avatar_pending: BTreeSet::new(),
         }
     }
 }
@@ -267,6 +324,9 @@ fn finish_history(request: &str, status: &'static str) {
     };
     let chat = chat.clone();
     core.pending_history.remove(&chat);
+    core.background_history.remove(&chat);
+    core.snapshot.history_backfill = core.background_history.len();
+    core.snapshot.revision = core.snapshot.revision.wrapping_add(1);
     if core.snapshot.view == chat {
         core.snapshot.history_status = status;
         core.snapshot.revision = core.snapshot.revision.wrapping_add(1);
@@ -333,6 +393,247 @@ async fn load_chat(archive: ArchiveHandle, chat: String, older: bool) -> Option<
     .flatten()
 }
 
+fn publish_account(snapshot: &mut Snapshot, client: &Client) {
+    snapshot.account_name = client.push_name();
+    snapshot.account_phone = client
+        .pn()
+        .map(|jid| jid.to_non_ad_string())
+        .unwrap_or_default();
+    snapshot.account_lid = client
+        .lid()
+        .map(|jid| jid.to_non_ad_string())
+        .unwrap_or_default();
+}
+
+fn full_history_device_props() -> DevicePropsOverride {
+    let mut history = default_history_sync_config();
+    // Use the SDK's documented full-history registration profile as a whole.
+    history.full_sync_days_limit = Some(365);
+    history.on_demand_ready = Some(true);
+    history.complete_on_demand_ready = Some(true);
+    DevicePropsOverride::new()
+        .with_os("WhatsAqq (HarmonyOS)")
+        .with_platform_type(wa::device_props::PlatformType::UWP)
+        .with_require_full_sync(true)
+        .with_history_sync_config(history)
+}
+
+fn request_history(client: &Arc<Client>, chat: String, anchor: HistoryAnchor, background: bool) {
+    let Ok(jid) = chat.parse::<Jid>() else {
+        return;
+    };
+    if !client.is_logged_in() {
+        return;
+    }
+    let id = client.generate_message_id();
+    let request = id.to_string();
+    {
+        let mut core = CORE.lock().expect("session state");
+        if core.snapshot.status != "online" || core.pending_history.contains_key(&chat) {
+            return;
+        }
+        if background {
+            core.background_history.insert(chat.clone());
+            core.snapshot.history_backfill = core.background_history.len();
+        }
+        core.prefetched_chats.insert(chat.clone());
+        core.pending_history.insert(chat.clone(), request.clone());
+        if core.snapshot.view == chat {
+            core.snapshot.history_status = "loading";
+        }
+        core.snapshot.revision = core.snapshot.revision.wrapping_add(1);
+    }
+    let client = Arc::clone(client);
+    tokio::spawn(async move {
+        let result = tokio::time::timeout(
+            Duration::from_secs(15),
+            client.fetch_message_history_with_id(
+                &jid,
+                &anchor.id,
+                anchor.outgoing,
+                anchor.timestamp,
+                PHONE_BATCH,
+                &id,
+            ),
+        )
+        .await;
+        if !matches!(result, Ok(Ok(()))) {
+            finish_history(&request, "failed");
+        } else {
+            tokio::time::sleep(Duration::from_secs(30)).await;
+            finish_history(&request, "timeout");
+        }
+    });
+}
+
+fn prefetch_missing_history(client: &Arc<Client>) {
+    let next = {
+        let core = CORE.lock().expect("session state");
+        if core.snapshot.status != "online"
+            || core.background_history.len() >= 2
+            || core.snapshot.sending
+        {
+            return;
+        }
+        core.snapshot
+            .chats
+            .iter()
+            .find(|chat| chat.preview.is_empty() && !core.prefetched_chats.contains(&chat.id))
+            .map(|chat| chat.id.clone())
+    };
+    if let Some(chat) = next {
+        request_history(
+            client,
+            chat,
+            HistoryAnchor {
+                id: String::new(),
+                outgoing: false,
+                timestamp: now(),
+            },
+            true,
+        );
+    }
+}
+
+async fn address_forms(client: &Client, jid: &Jid) -> Vec<String> {
+    let mut ids = vec![jid.to_non_ad_string()];
+    if let Ok(Some(pair)) = client.get_lid_pn_entry(jid).await {
+        ids.push(if jid.is_lid() {
+            format!("{}@s.whatsapp.net", pair.phone_number)
+        } else {
+            format!("{}@lid", pair.lid)
+        });
+    }
+    ids
+}
+
+fn fetch_avatar(client: &Arc<Client>, id: String) {
+    if !client.is_logged_in() {
+        return;
+    }
+    {
+        let mut core = CORE.lock().expect("session state");
+        if core.snapshot.avatars.iter().any(|avatar| avatar.id == id)
+            || core.avatar_pending.len() >= 4
+            || !core.avatar_pending.insert(id.clone())
+        {
+            return;
+        }
+    }
+    let client = Arc::clone(client);
+    tokio::spawn(async move {
+        let url = tokio::time::timeout(Duration::from_secs(12), async {
+            use whatsapp_rust::{ProfilePictureRequest, ProfilePictureTarget, ProfilePictureType};
+            let jid = id.parse::<Jid>().ok()?;
+            let target = if jid.is_group() {
+                ProfilePictureTarget::Group(&jid)
+            } else {
+                ProfilePictureTarget::Contact(&jid)
+            };
+            client
+                .pictures()
+                .lookup(ProfilePictureRequest::new(
+                    target,
+                    ProfilePictureType::Preview,
+                ))
+                .await
+                .ok()?
+                .into_found()
+                .map(|picture| picture.url)
+                .filter(|url| url.starts_with("https://"))
+        })
+        .await;
+        let mut core = CORE.lock().expect("session state");
+        core.avatar_pending.remove(&id);
+        if !matches!(core.snapshot.status, "unlinked" | "stopping") {
+            core.snapshot.avatars.push(Avatar {
+                id,
+                url: url.ok().flatten().unwrap_or_default(),
+            });
+            core.snapshot.revision = core.snapshot.revision.wrapping_add(1);
+        }
+    });
+}
+
+fn fetch_group_info(client: &Arc<Client>, archive: ArchiveHandle, id: String) {
+    let Ok(jid) = id.parse::<Jid>() else {
+        return;
+    };
+    if !jid.is_group() || !client.is_logged_in() {
+        update(|snapshot| snapshot.group_info_failed = true);
+        return;
+    }
+    update(|snapshot| {
+        snapshot.group_info = None;
+        snapshot.group_info_failed = false;
+    });
+    let client = Arc::clone(client);
+    tokio::spawn(async move {
+        let result = tokio::time::timeout(
+            Duration::from_secs(12),
+            client.groups().fetch_metadata(&jid),
+        )
+        .await;
+        let group = if let Ok(Ok(metadata)) = result {
+            let id = id.clone();
+            tokio::task::spawn_blocking(move || {
+                let mut archive = archive.lock().expect("recent archive");
+                let total = metadata
+                    .participant_count
+                    .map(|value| value as usize)
+                    .unwrap_or(metadata.participants.len())
+                    .max(metadata.participants.len());
+                let mut members = Vec::with_capacity(metadata.participants.len());
+                for member in metadata.participants {
+                    let address = member.jid.to_non_ad_string();
+                    let phone = member
+                        .phone_number
+                        .as_ref()
+                        .map(|jid| jid.to_non_ad_string());
+                    let name = archive
+                        .contact_name(&address)
+                        .ok()
+                        .flatten()
+                        .or_else(|| archive.contact_name(phone.as_deref()?).ok().flatten())
+                        .or_else(|| member.username.as_ref().map(ToString::to_string))
+                        .or_else(|| {
+                            phone
+                                .as_ref()
+                                .or_else(|| member.jid.is_pn().then_some(&address))
+                                .and_then(|jid| jid.split_once('@'))
+                                .map(|(number, _)| format!("+{number}"))
+                        })
+                        .unwrap_or_default();
+                    let admin = member.is_admin();
+                    members.push(GroupMember {
+                        id: address,
+                        name,
+                        admin,
+                    });
+                }
+                members.sort_by(|a, b| b.admin.cmp(&a.admin).then_with(|| a.name.cmp(&b.name)));
+                GroupInfo {
+                    id,
+                    subject: metadata.subject.unwrap_or_default(),
+                    description: metadata.description.unwrap_or_default(),
+                    total,
+                    members,
+                }
+            })
+            .await
+            .ok()
+        } else {
+            None
+        };
+        update(|snapshot| {
+            if snapshot.view == id && !matches!(snapshot.status, "unlinked" | "stopping") {
+                snapshot.group_info_failed = group.is_none();
+                snapshot.group_info = group;
+            }
+        });
+    });
+}
+
 async fn run(
     directory: &str,
     key: Zeroizing<[u8; 32]>,
@@ -374,12 +675,14 @@ async fn run(
     let lifecycle_archive = Arc::clone(&archive);
     let sync_archive = Arc::clone(&archive);
     let inbound_archive = Arc::clone(&archive);
+    let metadata_archive = Arc::clone(&archive);
     let mut builder = Bot::builder()
         .with_backend(database.store(1))
-        .with_device_props(DevicePropsOverride::new().with_os("WhatsAqq (HarmonyOS)"))
+        .with_device_props(full_history_device_props())
         .on_event_for(
             &[
                 EventKind::Connected,
+                EventKind::SelfPushNameUpdated,
                 EventKind::Disconnected,
                 EventKind::LoggedOut,
                 EventKind::PairingQrCode,
@@ -401,6 +704,10 @@ async fn run(
                             Event::Connected(_) if client.is_logged_in() => {
                                 snapshot.set_status("online");
                                 snapshot.local_ready = true;
+                                publish_account(snapshot, &client);
+                            }
+                            Event::SelfPushNameUpdated(event) => {
+                                snapshot.account_name.clone_from(&event.new_name);
                             }
                             Event::Disconnected(_)
                                 if !client.is_logged_in() && snapshot.status != "unlinked" =>
@@ -415,6 +722,13 @@ async fn run(
                                 snapshot.view.clear();
                                 snapshot.more_local = false;
                                 snapshot.history_status = "idle";
+                                snapshot.history_backfill = 0;
+                                snapshot.avatars.clear();
+                                snapshot.account_name.clear();
+                                snapshot.account_phone.clear();
+                                snapshot.account_lid.clear();
+                                snapshot.group_info = None;
+                                snapshot.group_info_failed = false;
                             }
                             Event::PairingQrCode(qr) if !client.is_logged_in() => {
                                 snapshot.status = "pairing";
@@ -444,6 +758,8 @@ async fn run(
                             let mut core = CORE.lock().expect("session state");
                             core.pending_history.clear();
                             core.prefetched_chats.clear();
+                            core.background_history.clear();
+                            core.avatar_pending.clear();
                         }
                         let _ = tokio::task::spawn_blocking(move || {
                             let mut archive = archive.lock().expect("recent archive");
@@ -477,32 +793,185 @@ async fn run(
                     }
                     return;
                 };
-                let mut result = None;
-                if let Some(request) = request {
-                    let requested = {
-                        let core = CORE.lock().expect("session state");
+                let (known, requested) = {
+                    let core = CORE.lock().expect("session state");
+                    let known: BTreeSet<String> = core
+                        .snapshot
+                        .chats
+                        .iter()
+                        .map(|chat| chat.id.clone())
+                        .collect();
+                    let requested = request.as_ref().and_then(|request| {
                         core.pending_history
                             .iter()
-                            .find(|(_, id)| **id == request)
+                            .find(|(_, id)| *id == request)
                             .map(|(chat, _)| chat.clone())
-                    };
-                    if let Some(chat) = requested {
-                        if let Ok(jid) = chat.parse::<Jid>()
-                            && let Ok(Some(pair)) = client.get_lid_pn_entry(&jid).await
-                        {
-                            let alias = if jid.is_lid() {
-                                format!("{}@s.whatsapp.net", pair.phone_number)
-                            } else {
-                                format!("{}@lid", pair.lid)
-                            };
+                    });
+                    (known, requested)
+                };
+                recent.reconcile_addresses(&known, requested.as_deref());
+                let mut result = None;
+                if let (Some(request), Some(chat)) = (request, requested) {
+                    if let Ok(jid) = chat.parse::<Jid>() {
+                        for alias in address_forms(&client, &jid).await.into_iter().skip(1) {
                             recent.apply_address_alias(&alias, &chat);
                         }
-                        result = Some((request, recent.reply_status(&chat)));
                     }
+                    result = Some((request, recent.reply_status(&chat)));
                 }
                 record_history(archive, recent.into_batch(), result).await;
             }
         })
+        .on_event_for(
+            &[
+                EventKind::ContactUpdate,
+                EventKind::ArchiveUpdate,
+                EventKind::Receipt,
+            ],
+            move |event, client| {
+                let archive = Arc::clone(&metadata_archive);
+                async move {
+                    match &*event {
+                        Event::ContactUpdate(update) => {
+                            let Some(name) = update
+                                .action
+                                .full_name
+                                .as_ref()
+                                .filter(|name| !name.trim().is_empty())
+                                .or(update
+                                    .action
+                                    .first_name
+                                    .as_ref()
+                                    .filter(|name| !name.trim().is_empty()))
+                            else {
+                                return;
+                            };
+                            let forms = address_forms(&client, &update.jid).await;
+                            let names = forms
+                                .into_iter()
+                                .map(|id| ContactName {
+                                    id,
+                                    name: name.clone(),
+                                    saved: true,
+                                })
+                                .collect();
+                            record_history(
+                                archive,
+                                CachedHistory {
+                                    names,
+                                    ..CachedHistory::default()
+                                },
+                                None,
+                            )
+                            .await;
+                        }
+                        Event::ArchiveUpdate(update) => {
+                            if !supported_chat(&update.jid) {
+                                return;
+                            }
+                            let Some(archived) = update.action.archived else {
+                                return;
+                            };
+                            let forms = address_forms(&client, &update.jid).await;
+                            let known = {
+                                let core = CORE.lock().expect("session state");
+                                forms
+                                    .iter()
+                                    .filter(|id| {
+                                        core.snapshot.chats.iter().any(|chat| chat.id == **id)
+                                    })
+                                    .cloned()
+                                    .collect::<Vec<_>>()
+                            };
+                            let ids = if known.is_empty() {
+                                &forms[..1]
+                            } else {
+                                &known
+                            };
+                            let chats = ids
+                                .iter()
+                                .map(|id| RecentChat {
+                                    id: id.clone(),
+                                    title: String::new(),
+                                    timestamp: 0,
+                                    archived: Some(archived),
+                                    archive_changed_at: update.timestamp.timestamp(),
+                                })
+                                .collect();
+                            record_history(
+                                archive,
+                                CachedHistory {
+                                    chats,
+                                    ..CachedHistory::default()
+                                },
+                                None,
+                            )
+                            .await;
+                        }
+                        Event::Receipt(receipt) => {
+                            let source = &receipt.source;
+                            if source.is_from_me || !supported_chat(&source.chat) {
+                                return;
+                            }
+                            let stage = match receipt.r#type {
+                                ReceiptType::Delivered | ReceiptType::Inactive => 2,
+                                ReceiptType::Read | ReceiptType::Played => 3,
+                                _ => return,
+                            };
+                            let ids: Vec<String> = receipt
+                                .message_ids
+                                .iter()
+                                .map(ToString::to_string)
+                                .collect();
+                            if source.chat.is_group() {
+                                if !(source.sender.is_pn() || source.sender.is_lid()) {
+                                    return;
+                                }
+                                let members = address_forms(&client, &source.sender).await;
+                                let member = members
+                                    .iter()
+                                    .find(|id| id.ends_with("@s.whatsapp.net"))
+                                    .unwrap_or(&members[0]);
+                                let group_delivery = ids
+                                    .into_iter()
+                                    .map(|id| GroupDelivery {
+                                        chat: source.chat.to_non_ad_string(),
+                                        id,
+                                        member: member.clone(),
+                                        stage,
+                                    })
+                                    .collect();
+                                record_history(
+                                    archive,
+                                    CachedHistory {
+                                        group_delivery,
+                                        ..CachedHistory::default()
+                                    },
+                                    None,
+                                )
+                                .await;
+                                return;
+                            }
+                            let forms = address_forms(&client, &source.chat).await;
+                            let _ = tokio::task::spawn_blocking(move || {
+                                let mut archive = archive.lock().expect("recent archive");
+                                if matches!(
+                                    CORE.lock().expect("session state").snapshot.status,
+                                    "unlinked" | "stopping"
+                                ) {
+                                    return;
+                                }
+                                if archive.delivery(&forms, &ids, stage).is_ok() {
+                                    let _ = read_view(&mut archive);
+                                }
+                            })
+                            .await;
+                        }
+                        _ => {}
+                    }
+                }
+            },
+        )
         .on_message(move |ctx| {
             let archive = Arc::clone(&inbound_archive);
             async move {
@@ -525,13 +994,15 @@ async fn run(
                     text,
                     quote: quoted_text(&ctx.message),
                     outgoing: source.is_from_me,
+                    delivery: i64::from(source.is_from_me),
                     timestamp: ctx.info.timestamp.timestamp(),
+                    ..Message::default()
                 };
                 record_history(
                     archive,
                     CachedHistory {
                         messages: vec![message],
-                        chats: Vec::new(),
+                        ..CachedHistory::default()
                     },
                     None,
                 )
@@ -548,10 +1019,16 @@ async fn run(
 
     let bot = builder.build().await.map_err(|_| "connection_error")?;
     let client = bot.client();
+    if saved_link {
+        update(|snapshot| publish_account(snapshot, &client));
+    }
     let mut handle = bot.spawn();
+    let mut history_tick = tokio::time::interval(Duration::from_secs(4));
+    history_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
         tokio::select! {
             _ = &mut handle => break,
+            _ = history_tick.tick() => prefetch_missing_history(&client),
             command = commands.recv() => {
                 let (address, text) = match command {
                     Some(Command::Send { chat, text }) => (chat, text),
@@ -559,39 +1036,18 @@ async fn run(
                         let Some(anchor) = load_chat(Arc::clone(&archive), chat.clone(), older).await else {
                             continue;
                         };
-                        let Ok(jid) = chat.parse::<Jid>() else { continue; };
-                        if !client.is_logged_in() {
-                            if older {
-                                update(|snapshot| snapshot.history_status = "offline");
-                            }
-                            continue;
+                        if older && !client.is_logged_in() {
+                            update(|snapshot| snapshot.history_status = "offline");
                         }
-                        let id = client.generate_message_id();
-                        let request = id.to_string();
-                        {
-                            let mut core = CORE.lock().expect("session state");
-                            if core.snapshot.status != "online" || core.pending_history.contains_key(&chat) {
-                                continue;
-                            }
-                            core.prefetched_chats.insert(chat.clone());
-                            core.pending_history.insert(chat, request.clone());
-                            core.snapshot.history_status = "loading";
-                            core.snapshot.revision = core.snapshot.revision.wrapping_add(1);
-                        }
-                        let client = Arc::clone(&client);
-                        tokio::spawn(async move {
-                            let result = tokio::time::timeout(Duration::from_secs(15),
-                                client.fetch_message_history_with_id(
-                                    &jid, &anchor.id, anchor.outgoing, anchor.timestamp, PHONE_BATCH, &id,
-                                )
-                            ).await;
-                            if !matches!(result, Ok(Ok(()))) {
-                                finish_history(&request, "failed");
-                            } else {
-                                tokio::time::sleep(Duration::from_secs(30)).await;
-                                finish_history(&request, "timeout");
-                            }
-                        });
+                        request_history(&client, chat, anchor, false);
+                        continue;
+                    }
+                    Some(Command::Avatar { target }) => {
+                        fetch_avatar(&client, target);
+                        continue;
+                    }
+                    Some(Command::GroupInfo { chat }) => {
+                        fetch_group_info(&client, Arc::clone(&archive), chat);
                         continue;
                     }
                     _ => {
@@ -617,12 +1073,13 @@ async fn run(
                         chat: address,
                         text,
                         outgoing: true,
+                        delivery: 1,
                         timestamp: now(),
                         ..Message::default()
                     };
                     record_history(Arc::clone(&archive), CachedHistory {
                         messages: vec![message],
-                        chats: Vec::new(),
+                        ..CachedHistory::default()
                     }, None).await;
                 }
                 update(|snapshot| {
@@ -690,6 +1147,8 @@ pub unsafe extern "C" fn wa_start(
             core.sender = None;
             core.pending_history.clear();
             core.prefetched_chats.clear();
+            core.background_history.clear();
+            core.avatar_pending.clear();
             if let Err(status) = result {
                 core.snapshot.set_status(status);
             } else if core.snapshot.status != "unlinked" {
@@ -778,6 +1237,57 @@ pub unsafe extern "C" fn wa_load_chat(chat: *const c_char, older: bool) -> bool 
             })
             .is_ok()
     })
+}
+
+/// Request the avatar for a displayed conversation or group member.
+///
+/// # Safety
+/// The target must be a readable NUL-terminated UTF-8 string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn wa_load_avatar(target: *const c_char) -> bool {
+    if target.is_null() {
+        return false;
+    }
+    // SAFETY: The native caller keeps its buffer alive until this function returns.
+    let Ok(target) = unsafe { CStr::from_ptr(target) }.to_str() else {
+        return false;
+    };
+    if !target.parse::<Jid>().is_ok_and(|jid| supported_chat(&jid)) {
+        return false;
+    }
+    let core = CORE.lock().expect("session state");
+    core.sender.as_ref().is_some_and(|sender| {
+        sender
+            .try_send(Command::Avatar {
+                target: target.to_owned(),
+            })
+            .is_ok()
+    })
+}
+
+/// Fetch current metadata for the group shown on screen.
+///
+/// # Safety
+/// The chat must be a readable NUL-terminated UTF-8 string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn wa_group_info(chat: *const c_char) -> bool {
+    if chat.is_null() {
+        return false;
+    }
+    // SAFETY: The native caller keeps its buffer alive until this function returns.
+    let Ok(chat) = unsafe { CStr::from_ptr(chat) }.to_str() else {
+        return false;
+    };
+    let core = CORE.lock().expect("session state");
+    core.snapshot.view == chat
+        && chat.parse::<Jid>().is_ok_and(|jid| jid.is_group())
+        && core.sender.as_ref().is_some_and(|sender| {
+            sender
+                .try_send(Command::GroupInfo {
+                    chat: chat.to_owned(),
+                })
+                .is_ok()
+        })
 }
 
 /// Cancel the current pairing attempt or close the connection.

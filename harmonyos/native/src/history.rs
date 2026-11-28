@@ -1,27 +1,33 @@
 //! Consume the recent conversation snapshot sent by the primary device.
 
-use super::recent::CachedHistory;
+use super::recent::{CachedHistory, ContactName, GroupDelivery};
 use super::{Message, RecentChat, message_preview, quoted_text, supported_chat};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use whatsapp_rust::prelude::{Jid, wa};
 use whatsapp_rust::wacore::types::events::LazyHistorySync;
 use whatsapp_rust::wacore_binary::JidExt;
 
 #[derive(Default)]
-pub(super) struct RecentHistory(CachedHistory, BTreeSet<String>);
+pub(super) struct RecentHistory {
+    batch: CachedHistory,
+    reached_end: BTreeSet<String>,
+    phone_by_lid: BTreeMap<String, String>,
+}
 
 impl RecentHistory {
     fn read_chat(&mut self, conversation: wa::Conversation) {
         let Ok(jid) = conversation.id.parse::<Jid>() else {
             return;
         };
-        if !supported_chat(&jid)
-            || conversation.locked == Some(true)
-            || conversation.archived == Some(true)
-        {
+        if !supported_chat(&jid) || conversation.locked == Some(true) {
             return;
         }
         let chat = jid.to_non_ad_string();
+        if jid.is_pn() {
+            self.learn_address_pair(Some(&chat), conversation.lid_jid.as_deref());
+        } else if jid.is_lid() {
+            self.learn_address_pair(conversation.pn_jid.as_deref(), Some(&chat));
+        }
         use wa::conversation::EndOfHistoryTransferType as End;
         if matches!(
             conversation.end_of_history_transfer_type,
@@ -30,7 +36,7 @@ impl RecentHistory {
                     | End::COMPLETE_ON_DEMAND_SYNC_WITH_MORE_MSG_ON_PRIMARY_BUT_NO_ACCESS
             )
         ) {
-            self.1.insert(chat.clone());
+            self.reached_end.insert(chat.clone());
         }
         let mut timestamp = conversation
             .last_msg_timestamp
@@ -67,7 +73,29 @@ impl RecentHistory {
             let Some(text) = message_preview(body) else {
                 continue;
             };
-            self.0.messages.push(Message {
+            if jid.is_group() && key.from_me == Some(true) {
+                for receipt in &info.user_receipt {
+                    let Ok(member) = receipt.user_jid.parse::<Jid>() else {
+                        continue;
+                    };
+                    let stage = if receipt.read_timestamp.unwrap_or(0) > 0
+                        || receipt.played_timestamp.unwrap_or(0) > 0
+                    {
+                        3
+                    } else if receipt.receipt_timestamp.unwrap_or(0) > 0 {
+                        2
+                    } else {
+                        continue;
+                    };
+                    self.batch.group_delivery.push(GroupDelivery {
+                        chat: chat.clone(),
+                        id: id.clone(),
+                        member: member.to_non_ad_string(),
+                        stage,
+                    });
+                }
+            }
+            self.batch.messages.push(Message {
                 id: id.clone(),
                 chat: chat.clone(),
                 sender: info.push_name.clone().unwrap_or_default(),
@@ -75,7 +103,8 @@ impl RecentHistory {
                     key.participant
                         .as_ref()
                         .or(info.participant.as_ref())
-                        .cloned()
+                        .and_then(|id| id.parse::<Jid>().ok())
+                        .map(|id| id.to_non_ad_string())
                         .unwrap_or_default()
                 } else {
                     chat.clone()
@@ -83,13 +112,24 @@ impl RecentHistory {
                 text,
                 quote: quoted_text(body),
                 outgoing: key.from_me.unwrap_or(false),
+                delivery: match info.status {
+                    Some(
+                        wa::web_message_info::Status::READ | wa::web_message_info::Status::PLAYED,
+                    ) => 3,
+                    Some(wa::web_message_info::Status::DELIVERY_ACK) => 2,
+                    Some(wa::web_message_info::Status::SERVER_ACK) => 1,
+                    _ => 0,
+                },
                 timestamp: i64::try_from(sent_at).unwrap_or(0),
+                ..Message::default()
             });
         }
-        self.0.chats.push(RecentChat {
+        self.batch.chats.push(RecentChat {
             id: chat,
             title,
             timestamp: i64::try_from(timestamp).unwrap_or(0),
+            archived: conversation.archived,
+            archive_changed_at: 0,
         });
     }
 
@@ -101,16 +141,109 @@ impl RecentHistory {
         while let Some(conversation) = stream.next_conversation()? {
             recent.read_chat(conversation);
         }
+        let remainder = stream.remainder()?;
+        for mapping in remainder.phone_number_to_lid_mappings {
+            recent.learn_address_pair(mapping.pn_jid.as_deref(), mapping.lid_jid.as_deref());
+        }
+        for item in remainder.pushnames {
+            if let (Some(id), Some(name)) = (item.id, item.pushname)
+                && let Ok(id) = id.parse::<Jid>()
+                && (id.is_pn() || id.is_lid())
+                && !name.trim().is_empty()
+            {
+                recent.batch.names.push(ContactName {
+                    id: id.to_non_ad_string(),
+                    name,
+                    saved: false,
+                });
+            }
+        }
         Ok(recent)
     }
 
+    fn learn_address_pair(&mut self, phone: Option<&str>, lid: Option<&str>) {
+        if let (Some(phone), Some(lid)) = (phone, lid)
+            && let (Ok(phone), Ok(lid)) = (phone.parse::<Jid>(), lid.parse::<Jid>())
+            && phone.is_pn()
+            && lid.is_lid()
+        {
+            self.phone_by_lid
+                .insert(lid.to_non_ad_string(), phone.to_non_ad_string());
+        }
+    }
+
+    pub(super) fn reconcile_addresses(
+        &mut self,
+        known: &BTreeSet<String>,
+        requested: Option<&str>,
+    ) {
+        // Keep ids already presented by the UI. Use the phone address for new conversations.
+        let aliases: BTreeMap<String, String> = self
+            .phone_by_lid
+            .iter()
+            .map(|(lid, phone)| {
+                if requested == Some(lid)
+                    || (requested != Some(phone) && known.contains(lid) && !known.contains(phone))
+                {
+                    (phone.clone(), lid.clone())
+                } else {
+                    (lid.clone(), phone.clone())
+                }
+            })
+            .collect();
+        for summary in &mut self.batch.chats {
+            if let Some(id) = aliases.get(&summary.id) {
+                summary.id.clone_from(id);
+            }
+        }
+        for message in &mut self.batch.messages {
+            if let Some(id) = aliases.get(&message.chat) {
+                message.chat.clone_from(id);
+            }
+            if let Some(id) = aliases.get(&message.author) {
+                message.author.clone_from(id);
+            }
+        }
+        for receipt in &mut self.batch.group_delivery {
+            if let Some(phone) = self.phone_by_lid.get(&receipt.member) {
+                receipt.member.clone_from(phone);
+            }
+        }
+        let lid_by_phone: BTreeMap<&String, &String> = self
+            .phone_by_lid
+            .iter()
+            .map(|(lid, phone)| (phone, lid))
+            .collect();
+        let alternate_names = self
+            .batch
+            .names
+            .iter()
+            .filter_map(|entry| {
+                let pair = self
+                    .phone_by_lid
+                    .get(&entry.id)
+                    .or_else(|| lid_by_phone.get(&entry.id).copied())?;
+                Some(ContactName {
+                    id: pair.clone(),
+                    name: entry.name.clone(),
+                    saved: entry.saved,
+                })
+            })
+            .collect::<Vec<_>>();
+        self.batch.names.extend(alternate_names);
+        self.reached_end = std::mem::take(&mut self.reached_end)
+            .into_iter()
+            .map(|entry| aliases.get(&entry).cloned().unwrap_or(entry))
+            .collect();
+    }
+
     pub(super) fn apply_address_alias(&mut self, alias: &str, requested: &str) {
-        for summary in &mut self.0.chats {
+        for summary in &mut self.batch.chats {
             if summary.id == alias {
                 summary.id = requested.to_owned();
             }
         }
-        for message in &mut self.0.messages {
+        for message in &mut self.batch.messages {
             if message.chat == alias {
                 message.chat = requested.to_owned();
                 if message.author == alias {
@@ -118,16 +251,16 @@ impl RecentHistory {
                 }
             }
         }
-        if self.1.remove(alias) {
-            self.1.insert(requested.to_owned());
+        if self.reached_end.remove(alias) {
+            self.reached_end.insert(requested.to_owned());
         }
     }
 
     pub(super) fn reply_status(&self, requested: &str) -> &'static str {
-        if self.1.contains(requested) {
+        if self.reached_end.contains(requested) {
             "unavailable"
         } else if self
-            .0
+            .batch
             .messages
             .iter()
             .any(|message| message.chat == requested)
@@ -139,7 +272,7 @@ impl RecentHistory {
     }
 
     pub(super) fn into_batch(self) -> CachedHistory {
-        self.0
+        self.batch
     }
 }
 
@@ -159,10 +292,10 @@ mod tests {
         let mut recent = RecentHistory::default();
         recent.read_chat(visible);
         recent.read_chat(locked);
-        assert_eq!(recent.0.chats.len(), 1);
-        assert_eq!(recent.0.chats[0].title, "Fixture");
-        assert_eq!(recent.0.chats[0].timestamp, 42);
-        assert!(recent.0.messages.is_empty());
+        assert_eq!(recent.batch.chats.len(), 1);
+        assert_eq!(recent.batch.chats[0].title, "Fixture");
+        assert_eq!(recent.batch.chats[0].timestamp, 42);
+        assert!(recent.batch.messages.is_empty());
     }
     #[test]
     fn imported_text_is_available_from_the_conversation_snapshot() {

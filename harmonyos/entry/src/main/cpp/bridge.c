@@ -6,6 +6,8 @@
 
 extern bool wa_start(const char *directory, const uint8_t *key, const char *phone);
 extern bool wa_stop(void);
+extern bool wa_group_info(const char *chat);
+extern bool wa_load_avatar(const char *target);
 extern bool wa_load_chat(const char *chat, bool older);
 extern bool wa_send(const char *chat, const char *message);
 extern char *wa_snapshot(uint32_t revision);
@@ -68,6 +70,30 @@ static napi_value send_text(napi_env env, napi_callback_info info)
     return boolean(env, wa_send(chat, text));
 }
 
+static napi_value group_info(napi_env env, napi_callback_info info)
+{
+    size_t argc = 1;
+    napi_value argv[1];
+    char chat[256];
+    if (napi_get_cb_info(env, info, &argc, argv, NULL, NULL) != napi_ok || argc != 1 ||
+        !read_string(env, argv[0], chat, sizeof(chat))) {
+        return boolean(env, false);
+    }
+    return boolean(env, wa_group_info(chat));
+}
+
+static napi_value load_avatar(napi_env env, napi_callback_info info)
+{
+    size_t argc = 1;
+    napi_value argv[1];
+    char target[256];
+    if (napi_get_cb_info(env, info, &argc, argv, NULL, NULL) != napi_ok || argc != 1 ||
+        !read_string(env, argv[0], target, sizeof(target))) {
+        return boolean(env, false);
+    }
+    return boolean(env, wa_load_avatar(target));
+}
+
 static napi_value load_chat(napi_env env, napi_callback_info info)
 {
     size_t argc = 2;
@@ -102,6 +128,8 @@ static napi_value initialize(napi_env env, napi_value exports)
     const napi_property_descriptor methods[] = {
         { "start", NULL, start, NULL, NULL, NULL, napi_default, NULL },
         { "stop", NULL, stop, NULL, NULL, NULL, napi_default, NULL },
+        { "groupInfo", NULL, group_info, NULL, NULL, NULL, napi_default, NULL },
+        { "loadAvatar", NULL, load_avatar, NULL, NULL, NULL, napi_default, NULL },
         { "loadChat", NULL, load_chat, NULL, NULL, NULL, napi_default, NULL },
         { "send", NULL, send_text, NULL, NULL, NULL, napi_default, NULL },
         { "snapshot", NULL, snapshot, NULL, NULL, NULL, napi_default, NULL },

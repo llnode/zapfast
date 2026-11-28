@@ -14,6 +14,7 @@ const MUTED = '#4C6570';
 const MINT = '#BCF1C7';
 const LINE = '#DCE5E2';
 const AVATAR_BG = '#D4E9E3';
+const READ_TICK = '#176DC2';
 
 class PhoneTabMaterial implements AttributeModifier<TabsAttribute> {
   applyNormalAttribute(tabs: TabsAttribute): void {
@@ -40,6 +41,9 @@ interface ChatMessage {
   quote: string;
   outgoing: boolean;
   timestamp: number;
+  delivery: number;
+  groupDelivered: number;
+  groupRead: number;
 }
 
 interface MessageRow {
@@ -92,6 +96,10 @@ class ChatMessages implements IDataSource {
           operations.push({ type: DataOperationType.ADD, index: index - added, count: added });
           added = 0;
         }
+        if (previous[oldIndex].delivery !== next[index].delivery || previous[oldIndex].sender !== next[index].sender ||
+          previous[oldIndex].groupDelivered !== next[index].groupDelivered || previous[oldIndex].groupRead !== next[index].groupRead) {
+          operations.push({ type: DataOperationType.CHANGE, index: index });
+        }
         oldIndex++;
       } else {
         added++;
@@ -113,6 +121,26 @@ interface RecentChat {
   title: string;
   timestamp: number;
   preview: string;
+  archived: number;
+}
+
+interface Avatar {
+  id: string;
+  url: string;
+}
+
+interface GroupMember {
+  id: string;
+  name: string;
+  admin: boolean;
+}
+
+interface GroupInfo {
+  id: string;
+  subject: string;
+  description: string;
+  total: number;
+  members: GroupMember[];
 }
 
 interface Snapshot {
@@ -131,6 +159,13 @@ interface Snapshot {
   view: string;
   moreLocal: boolean;
   historyStatus: string;
+  historyBackfill: number;
+  avatars: Avatar[];
+  accountName: string;
+  accountPhone: string;
+  accountLid: string;
+  groupInfo: GroupInfo | null;
+  groupInfoFailed: boolean;
 }
 
 interface ChatRow {
@@ -138,6 +173,7 @@ interface ChatRow {
   title: string;
   preview: string;
   timestamp: number;
+  archived: boolean;
 }
 
 @Entry
@@ -163,6 +199,16 @@ struct Index {
   @State private moreLocal: boolean = false;
   @State private localReady: boolean = false;
   @State private historyWriteFailed: boolean = false;
+  @State private historyBackfill: number = 0;
+  @State private accountName: string = '';
+  @State private accountPhone: string = '';
+  @State private accountLid: string = '';
+  @State private avatars: Map<string, string> = new Map();
+  @State private showingInfo: boolean = false;
+  @State private receiptInfo: ChatMessage | null = null;
+  @State private showArchived: boolean = false;
+  @State private activeGroup: GroupInfo | null = null;
+  @State private groupInfoFailed: boolean = false;
   @State private openingLocal: boolean = false;
   private triedResume: boolean = false;
   private readonly tabsMaterial: PhoneTabMaterial = new PhoneTabMaterial();
@@ -178,6 +224,8 @@ struct Index {
   private readonly drafts: Map<string, string> = new Map();
   private readonly scroller: Scroller = new Scroller();
   private readonly messageSource: ChatMessages = new ChatMessages();
+  private readonly visibleAvatars: Set<string> = new Set();
+  private readonly avatarRequested: Map<string, number> = new Map();
 
   onPageShow(): void {
     if (!native || typeof native.snapshot !== 'function') {
@@ -187,7 +235,10 @@ struct Index {
     }
     if (this.timer < 0) {
       this.refresh();
-      this.timer = setInterval(() => this.refresh(), 250);
+      this.timer = setInterval(() => {
+        this.refresh();
+        this.loadVisibleAvatar();
+      }, 250);
     }
     if (!this.triedResume && this.status === 'idle') {
       this.triedResume = true;
@@ -204,6 +255,14 @@ struct Index {
   }
 
   onBackPress(): boolean {
+    if (this.receiptInfo !== null) {
+      this.receiptInfo = null;
+      return true;
+    }
+    if (this.showingInfo) {
+      this.showingInfo = false;
+      return true;
+    }
     if (this.selected.length === 0) {
       return false;
     }
@@ -236,6 +295,19 @@ struct Index {
     this.pairingError = snapshot.pairingError;
     this.localReady = snapshot.localReady;
     this.historyWriteFailed = snapshot.historyWriteFailed;
+    this.historyBackfill = snapshot.historyBackfill;
+    this.accountName = snapshot.accountName;
+    this.accountPhone = snapshot.accountPhone;
+    this.accountLid = snapshot.accountLid;
+    this.activeGroup = snapshot.groupInfo?.id === this.selected ? snapshot.groupInfo : null;
+    if (this.showingInfo && this.selected.endsWith('@g.us')) {
+      this.groupInfoFailed = snapshot.groupInfoFailed;
+    }
+    if (snapshot.avatars.length !== this.avatars.size) {
+      const avatars: Map<string, string> = new Map();
+      snapshot.avatars.forEach((avatar: Avatar) => { avatars.set(avatar.id, avatar.url); });
+      this.avatars = avatars;
+    }
     if (snapshot.localReady || (snapshot.status !== 'idle' && snapshot.status !== 'connecting')) {
       this.openingLocal = false;
     }
@@ -257,15 +329,23 @@ struct Index {
     if (this.status === 'unlinked') {
       this.tab = 0;
       this.selected = '';
+      this.showingInfo = false;
+      this.avatarRequested.clear();
       this.draft = '';
       this.drafts.clear();
     }
     this.chats = snapshot.chats.map((chat: RecentChat): ChatRow => ({
       id: chat.id,
-      title: chat.title || this.chatTitle(chat.id),
+      title: chat.id === this.accountPhone || chat.id === this.accountLid
+        ? (this.accountName.length > 0 ? this.accountName + '（你）' : '给自己发消息')
+        : chat.title || this.chatTitle(chat.id),
       preview: chat.preview || '历史消息尚未同步',
-      timestamp: chat.timestamp
+      timestamp: chat.timestamp,
+      archived: chat.archived > 0
     }));
+    if (this.selected.length > 0) {
+      this.title = this.chats.find((item: ChatRow): boolean => item.id === this.selected)?.title ?? this.title;
+    }
     if (snapshot.view === this.selected) {
       this.historyStatus = snapshot.historyStatus;
       this.moreLocal = snapshot.moreLocal;
@@ -285,6 +365,9 @@ struct Index {
   private updateMessages(next: ChatMessage[]): void {
     const previousLast = this.messageSource.lastKey();
     this.messageSource.replace(next);
+    if (this.receiptInfo !== null) {
+      this.receiptInfo = next.find((message: ChatMessage): boolean => message.id === this.receiptInfo?.id) ?? null;
+    }
     this.messageCount = next.length;
     if (this.chatListMounted && !this.showLatest && next.length > 0 && previousLast !== this.messageSource.lastKey()) {
       this.scroller.scrollEdge(Edge.Bottom);
@@ -439,6 +522,7 @@ struct Index {
     const term = this.search.trim().toLowerCase();
     return this.chats.filter((chat: ChatRow): boolean =>
       (!groupsOnly || chat.id.endsWith('@g.us')) &&
+      chat.archived === (!groupsOnly && this.showArchived) &&
       (term.length === 0 || chat.title.toLowerCase().includes(term) ||
         chat.preview.toLowerCase().includes(term)));
   }
@@ -450,13 +534,64 @@ struct Index {
     this.showLatest = false;
   }
 
+  private openChatInfo(): void {
+    this.showingInfo = true;
+    if (this.selected.endsWith('@g.us') && this.activeGroup === null) {
+      this.groupInfoFailed = !native.groupInfo(this.selected);
+    }
+  }
+
+  private loadVisibleAvatar(): void {
+    if (this.status !== 'online') {
+      return;
+    }
+    const now = Date.now();
+    for (const id of this.visibleAvatars) {
+      if (!this.avatars.has(id) && now - (this.avatarRequested.get(id) ?? 0) > 3500) {
+        if (native.loadAvatar(id)) {
+          this.avatarRequested.set(id, now);
+        }
+        break;
+      }
+    }
+  }
+
+  private groupSender(message: ChatMessage): string {
+    if (message.sender.trim().length > 0) {
+      return message.sender;
+    }
+    if (message.author.endsWith('@s.whatsapp.net')) {
+      return '+' + message.author.split('@')[0];
+    }
+    return '群成员';
+  }
+
   @Builder
-  private avatar(label: string, size: number) {
-    Text(Array.from(label.trim()).slice(0, 2).join('').toUpperCase())
-      .fontSize(size * 0.32).fontWeight(FontWeight.Bold).fontColor(INK)
-      .textAlign(TextAlign.Center).width(size).height(size)
-      .borderRadius(size * 0.28).backgroundColor(AVATAR_BG)
-      .accessibilityLevel('no');
+  private avatar(label: string, size: number, id: string = '') {
+    Stack() {
+      Text(Array.from(label.trim()).slice(0, 2).join('').toUpperCase())
+        .fontSize(size * 0.32).fontWeight(FontWeight.Bold).fontColor(INK).textAlign(TextAlign.Center);
+      if ((this.avatars.get(id) ?? '').length > 0) {
+        Image(this.avatars.get(id) ?? '')
+          .width('100%').height('100%').objectFit(ImageFit.Cover).borderRadius(size / 2);
+      }
+    }.width(size).height(size).borderRadius(size / 2).backgroundColor(AVATAR_BG)
+      .accessibilityLevel('no')
+      .onAppear(() => {
+        if (id.length > 0) {
+          this.visibleAvatars.add(id);
+        }
+      })
+      .onDisAppear(() => { this.visibleAvatars.delete(id); });
+  }
+
+  @Builder
+  private delivery(message: ChatMessage) {
+    Text(message.delivery >= 2 ? '✓✓' : message.delivery === 1 ? '✓' : '')
+      .fontSize(12).fontWeight(FontWeight.Medium).fontColor(message.delivery >= 3 ? READ_TICK : MUTED)
+      .accessibilityText(message.delivery >= 3 ? '已读，消息信息' :
+        message.delivery === 2 ? '已送达，消息信息' : '已发送，消息信息')
+      .onClick(() => { this.receiptInfo = message; });
   }
 
   @Builder
@@ -466,13 +601,27 @@ struct Index {
         Button({ type: ButtonType.Circle }) {
           SymbolGlyph($r('sys.symbol.chevron_left')).fontSize(19).fontColor([INK]);
         }.width(40).height(40).backgroundColor(PAPER)
-          .accessibilityText('返回会话列表').onClick(() => this.closeChat());
-        this.avatar(this.title, 37);
-        Column({ space: 3 }) {
-          Text(this.title).fontSize(17).fontWeight(FontWeight.Bold).fontColor(INK)
-            .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis });
-          Text(this.connectionLabel()).fontSize(12).fontColor(MUTED);
-        }.alignItems(HorizontalAlign.Start).layoutWeight(1);
+          .accessibilityText(this.showingInfo || this.receiptInfo !== null ? '返回消息' : '返回会话列表')
+          .onClick(() => {
+            if (this.receiptInfo !== null) {
+              this.receiptInfo = null;
+            } else if (this.showingInfo) {
+              this.showingInfo = false;
+            } else {
+              this.closeChat();
+            }
+          });
+        Row({ space: 10 }) {
+          this.avatar(this.title, 38, this.selected);
+          Column({ space: 3 }) {
+            Text(this.title).fontSize(17).fontWeight(FontWeight.Bold).fontColor(INK)
+              .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis });
+            if (this.status !== 'online' || this.selected.endsWith('@g.us')) {
+              Text(this.status === 'online' ? '群聊' : this.connectionLabel()).fontSize(12).fontColor(MUTED);
+            }
+          }.alignItems(HorizontalAlign.Start).layoutWeight(1);
+        }.layoutWeight(1).onClick(() => this.openChatInfo())
+          .accessibilityText(this.title + '，会话信息');
       } else {
         Text('WhatsAqq').fontSize(23).fontWeight(FontWeight.Bold).fontColor(INK);
       }
@@ -537,12 +686,22 @@ struct Index {
         Row({ space: 12 }) {
           Text(groupsOnly ? '群组' : '会话')
             .layoutWeight(1).fontSize(31).fontWeight(FontWeight.Bold).fontColor(INK);
-          if (this.status !== 'online') {
-            Text(this.connectionLabel()).fontSize(12).fontColor(MUTED);
+          if (this.status !== 'online' || this.historyBackfill > 0) {
+            Text(this.status === 'online' ? '同步历史中' : this.connectionLabel()).fontSize(12).fontColor(MUTED);
           }
         }.width('100%').alignItems(VerticalAlign.Bottom);
         if (this.historyWriteFailed) {
           Text('最新会话暂未写入本机。').fontSize(13).fontColor('#855324');
+        }
+        if (!groupsOnly && (this.showArchived || this.chats.some((chat: ChatRow): boolean => chat.archived))) {
+          Row({ space: 8 }) {
+            Button(this.showArchived ? '返回全部会话' : '已归档')
+              .fontSize(13).height(34).backgroundColor(PAPER).fontColor(INK)
+              .onClick(() => {
+                this.showArchived = !this.showArchived;
+                this.search = '';
+              });
+          }.width('100%');
         }
         Row({ space: 9 }) {
           SymbolGlyph($r('sys.symbol.magnifyingglass')).fontSize(18).fontColor([MUTED]);
@@ -567,7 +726,7 @@ struct Index {
           ForEach(this.matchingChats(groupsOnly), (chat: ChatRow) => {
             ListItem() {
               Row({ space: 12 }) {
-                this.avatar(chat.title, 44);
+                this.avatar(chat.title, 48, chat.id);
                 Column({ space: 5 }) {
                   Row({ space: 8 }) {
                     Text(chat.title).layoutWeight(1).fontSize(16).fontWeight(FontWeight.Bold)
@@ -594,8 +753,19 @@ struct Index {
   private profile() {
     Column({ space: 16 }) {
       Text('我的').fontSize(29).fontWeight(FontWeight.Bold).fontColor(INK);
+      Row({ space: 13 }) {
+        this.avatar(this.accountName || 'WA', 58, this.accountPhone || this.accountLid);
+        Column({ space: 4 }) {
+          Text(this.accountName || 'WhatsApp 账号')
+            .fontSize(20).fontWeight(FontWeight.Bold).fontColor(INK)
+            .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis });
+          if (this.accountPhone.length > 0) {
+            Text('+' + this.accountPhone.split('@')[0]).fontSize(14).fontColor(MUTED);
+          }
+        }.alignItems(HorizontalAlign.Start).layoutWeight(1);
+      }.width('100%').padding(14).backgroundColor(WHITE)
+        .borderRadius(16).border({ width: 1, color: LINE });
       Row({ space: 12 }) {
-        this.avatar('WA', 48);
         Column({ space: 4 }) {
           Text('设备关联').fontSize(17).fontWeight(FontWeight.Bold).fontColor(INK);
           Text(this.connectionLabel()).fontSize(14).fontColor(MUTED);
@@ -672,10 +842,14 @@ struct Index {
                     .padding({ left: 10, right: 10, top: 4, bottom: 4 })
                     .backgroundColor(AVATAR_BG).borderRadius(7).margin({ top: 9, bottom: 3 });
                 }
-                Row() {
+                Row({ space: 7 }) {
+                  if (!row.message.outgoing && row.message.chat.endsWith('@g.us')) {
+                    this.avatar(this.groupSender(row.message), 28, row.message.author);
+                  }
                   Column({ space: 4 }) {
-                    if (!row.message.outgoing && row.message.chat.endsWith('@g.us') && row.message.sender.length > 0) {
-                      Text(row.message.sender).fontSize(12).fontWeight(FontWeight.Bold).fontColor(INK);
+                    if (!row.message.outgoing && row.message.chat.endsWith('@g.us')) {
+                      Text(this.groupSender(row.message)).fontSize(13).fontWeight(FontWeight.Bold).fontColor(INK)
+                        .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis });
                     }
                     if (row.message.quote.length > 0) {
                       Column({ space: 4 }) {
@@ -686,21 +860,29 @@ struct Index {
                         .backgroundColor('#E2EFEB').borderRadius(6);
                     }
                     Text(row.message.text).fontSize(16).fontColor(INK).copyOption(CopyOptions.LocalDevice);
-                    if (row.message.timestamp > 0) {
-                      Text(messageClock(row.message.timestamp)).fontSize(11).fontColor(MUTED)
-                        .alignSelf(ItemAlign.End);
-                    }
-                  }.alignItems(HorizontalAlign.Start).constraintSize({ maxWidth: '83%' })
+                    Row({ space: 4 }) {
+                      if (row.message.timestamp > 0) {
+                        Text(messageClock(row.message.timestamp)).fontSize(11).fontColor(MUTED);
+                      }
+                      if (row.message.outgoing && row.message.delivery > 0) {
+                        this.delivery(row.message);
+                      }
+                    }.alignSelf(ItemAlign.End);
+                  }.alignItems(HorizontalAlign.Start).constraintSize({
+                    maxWidth: !row.message.outgoing && row.message.chat.endsWith('@g.us') ? '76%' : '83%'
+                  })
                     .padding({ top: 8, left: 12, right: 12, bottom: 7 })
                     .backgroundColor(row.message.outgoing ? MINT : WHITE)
                     .borderRadius(row.message.outgoing
                       ? { topLeft: 15, topRight: 15, bottomLeft: 15, bottomRight: 4 }
                       : { topLeft: 15, topRight: 15, bottomLeft: 4, bottomRight: 15 });
-                }.width('100%').justifyContent(row.message.outgoing ? FlexAlign.End : FlexAlign.Start);
+                }.width('100%').alignItems(VerticalAlign.Bottom)
+                  .justifyContent(row.message.outgoing ? FlexAlign.End : FlexAlign.Start);
               }.width('100%');
             }
           }, (row: MessageRow): string =>
-            JSON.stringify([row.message.id, row.message.outgoing, row.message.author, row.day]));
+            JSON.stringify([row.message.id, row.message.outgoing, row.message.author, row.day,
+              row.message.delivery, row.message.sender, row.message.groupDelivered, row.message.groupRead]));
         }.width('100%').height('100%').padding({ left: 13, right: 13, top: 8, bottom: 12 })
           .cachedCount(7)
           .scrollBar(BarState.Off)
@@ -763,11 +945,76 @@ struct Index {
     }.width('100%').padding({ left: 12, right: 12, top: 8, bottom: 8 }).backgroundColor(WHITE);
   }
 
+  @Builder
+  private messageInfo(message: ChatMessage) {
+    Column({ space: 14 }) {
+      Text('消息信息').fontSize(27).fontWeight(FontWeight.Bold).fontColor(INK);
+      Text(message.text).fontSize(16).fontColor(INK).textAlign(TextAlign.Start)
+        .width('100%').maxLines(5).textOverflow({ overflow: TextOverflow.Ellipsis })
+        .padding(14).backgroundColor(MINT).borderRadius(13);
+      Text(messageDay(message.timestamp) + ' ' + messageClock(message.timestamp)).fontSize(13).fontColor(MUTED);
+      if (message.chat.endsWith('@g.us')) {
+        Text('已确认送达的成员  ' + message.groupDelivered).fontSize(16).fontColor(INK);
+        Text('已确认已读的成员  ' + message.groupRead).fontSize(16).fontColor(INK);
+      } else {
+        Text(message.delivery >= 3 ? '已读' : message.delivery === 2 ? '已送达' : '已发送')
+          .fontSize(16).fontColor(message.delivery >= 3 ? READ_TICK : INK);
+      }
+    }.alignItems(HorizontalAlign.Start).layoutWeight(1).width('100%').padding(20);
+  }
+
+  @Builder
+  private chatInfo() {
+    List({ space: 10 }) {
+      ListItem() {
+        Column({ space: 14 }) {
+          this.avatar(this.activeGroup?.subject || this.title, 82, this.selected);
+          Text(this.activeGroup?.subject || this.title)
+            .fontSize(25).fontWeight(FontWeight.Bold).fontColor(INK).textAlign(TextAlign.Center);
+          if (this.selected.endsWith('@s.whatsapp.net')) {
+            Text('+' + this.selected.split('@')[0]).fontSize(16).fontColor(MUTED);
+          } else if (this.selected.endsWith('@g.us')) {
+            if (this.activeGroup !== null) {
+              Text(this.activeGroup.total.toString() + ' 位成员').fontSize(15).fontColor(MUTED);
+              if (this.activeGroup.description.length > 0) {
+                Text(this.activeGroup.description).fontSize(15).fontColor(INK).textAlign(TextAlign.Center);
+              }
+            } else if (this.groupInfoFailed) {
+              Button('重新加载群聊信息').fontSize(14).backgroundColor(INK).fontColor(WHITE)
+                .onClick(() => this.openChatInfo());
+            } else {
+              LoadingProgress().height(24).width(24).color(INK).accessibilityText('正在加载群聊信息');
+            }
+          }
+        }.width('100%').padding({ left: 20, right: 20, top: 30, bottom: 18 });
+      }
+      ForEach(this.activeGroup?.members ?? [], (member: GroupMember) => {
+        ListItem() {
+          Row({ space: 12 }) {
+            this.avatar(member.name || '群成员', 40, member.id);
+            Text(member.name || '群成员').fontSize(16).fontColor(INK).layoutWeight(1)
+              .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis });
+            if (member.admin) {
+              Text('群管理员').fontSize(12).fontColor(MUTED);
+            }
+          }.width('100%').padding({ left: 14, right: 14, top: 8, bottom: 8 });
+        }
+      }, (member: GroupMember): string => member.id);
+    }.layoutWeight(1).width('100%').padding({ left: 12, right: 12, bottom: 14 })
+      .scrollBar(BarState.Off).backgroundColor(WHITE);
+  }
+
   build() {
     Column() {
       if (this.selected.length > 0) {
         this.header();
-        this.chat();
+        if (this.receiptInfo !== null) {
+          this.messageInfo(this.receiptInfo);
+        } else if (this.showingInfo) {
+          this.chatInfo();
+        } else {
+          this.chat();
+        }
       } else if (this.rootVisible()) {
         this.homeTabs();
       } else if (this.openingLocal) {
