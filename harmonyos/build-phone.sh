@@ -21,9 +21,10 @@ fi
 export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_OHOS_LINKER="$compiler"
 export CC_aarch64_unknown_linux_ohos="$compiler"
 export AR_aarch64_unknown_linux_ohos="$ndk/llvm/bin/llvm-ar"
+export RANLIB_aarch64_unknown_linux_ohos="$ndk/llvm/bin/llvm-ranlib"
 export CARGO_TARGET_DIR="$cache/native"
 cargo rustc --locked --manifest-path "$project/native/Cargo.toml" --target "$target" \
-    -- -C link-arg=-Wl,-soname,libwhatsaqq_core.so
+    -- -C link-arg=-Wl,-soname,libwhatsaqq_core.so -C link-arg=-Wl,--no-undefined
 
 stage=$(mktemp -d "$cache/project.XXXXXX")
 trap 'rm -rf -- "$stage"' EXIT

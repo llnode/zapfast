@@ -62,6 +62,11 @@ struct Index {
   private readonly scroller: Scroller = new Scroller();
 
   onPageShow(): void {
+    if (!native || typeof native.snapshot !== 'function') {
+      this.status = 'native_error';
+      this.feedback = '无法加载消息核心。';
+      return;
+    }
     if (this.timer < 0) {
       this.refresh();
       this.timer = setInterval(() => this.refresh(), 500);
@@ -220,6 +225,7 @@ struct Index {
       case 'connecting': return '连接中';
       case 'reconnecting': return '正在重连';
       case 'unlinked': return '关联已失效';
+      case 'native_error': return '消息核心不可用';
       case 'storage_error': return '无法打开加密会话';
       case 'connection_error': return '连接启动失败';
       case 'stopping': return '正在结束连接';
