@@ -6,6 +6,7 @@
 
 extern bool wa_start(const char *directory, const uint8_t *key, const char *phone);
 extern bool wa_stop(void);
+extern bool wa_load_chat(const char *chat, bool older);
 extern bool wa_send(const char *chat, const char *message);
 extern char *wa_snapshot(uint32_t revision);
 extern void wa_free(char *value);
@@ -67,6 +68,20 @@ static napi_value send_text(napi_env env, napi_callback_info info)
     return boolean(env, wa_send(chat, text));
 }
 
+static napi_value load_chat(napi_env env, napi_callback_info info)
+{
+    size_t argc = 2;
+    napi_value argv[2];
+    char chat[256];
+    bool older = false;
+    if (napi_get_cb_info(env, info, &argc, argv, NULL, NULL) != napi_ok || argc != 2 ||
+        !read_string(env, argv[0], chat, sizeof(chat)) ||
+        napi_get_value_bool(env, argv[1], &older) != napi_ok) {
+        return boolean(env, false);
+    }
+    return boolean(env, wa_load_chat(chat, older));
+}
+
 static napi_value snapshot(napi_env env, napi_callback_info info)
 {
     size_t argc = 1;
@@ -87,6 +102,7 @@ static napi_value initialize(napi_env env, napi_value exports)
     const napi_property_descriptor methods[] = {
         { "start", NULL, start, NULL, NULL, NULL, napi_default, NULL },
         { "stop", NULL, stop, NULL, NULL, NULL, napi_default, NULL },
+        { "loadChat", NULL, load_chat, NULL, NULL, NULL, napi_default, NULL },
         { "send", NULL, send_text, NULL, NULL, NULL, napi_default, NULL },
         { "snapshot", NULL, snapshot, NULL, NULL, NULL, napi_default, NULL },
     };

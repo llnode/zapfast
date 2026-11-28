@@ -4,14 +4,14 @@ mod history;
 mod recent;
 
 use diesel::{RunQueryDsl, SqliteConnection};
-use recent::{ArchiveHandle, CachedHistory, RecentArchive};
+use recent::{ArchiveHandle, CachedHistory, ChatSummary, RecentArchive};
 use serde::{Deserialize, Serialize};
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{CStr, CString, c_char};
 use std::fmt::Write;
 use std::path::Path;
 use std::sync::{Arc, Mutex, Once};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::sync::mpsc;
 use whatsapp_rust::pair_code::PairCodeOptions;
 use whatsapp_rust::prelude::{Bot, Event, EventKind, Jid, MessageExt, wa};
@@ -20,13 +20,14 @@ use whatsapp_rust::wacore_binary::JidExt;
 use whatsapp_rust_sqlite_storage::{SqliteDatabase, SqliteDatabaseConfig};
 use zeroize::Zeroizing;
 
-const MAX_CHATS: usize = 100;
-const MAX_MESSAGES: usize = 250;
+const PAGE_SIZE: i64 = 1000;
+const SHORT_CHAT_PREFETCH: usize = 15;
+const PHONE_BATCH: i32 = 50;
 const MAX_TEXT_BYTES: usize = 16_384;
 static CORE: Mutex<Core> = Mutex::new(Core::new());
 static INSTALL_PANIC_HOOK: Once = Once::new();
 
-#[derive(Clone, Deserialize, Serialize)]
+#[derive(Clone, Default, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct Message {
     id: String,
@@ -60,17 +61,24 @@ struct Snapshot {
     send_failed: bool,
     local_ready: bool,
     history_write_failed: bool,
-    messages: VecDeque<Message>,
-    chats: VecDeque<RecentChat>,
+    messages: Vec<Message>,
+    chats: Vec<ChatSummary>,
+    view: String,
+    more_local: bool,
+    history_status: &'static str,
 }
 
 struct Core {
     snapshot: Snapshot,
     sender: Option<mpsc::Sender<Command>>,
+    page_size: i64,
+    pending_history: BTreeMap<String, String>,
+    prefetched_chats: BTreeSet<String>,
 }
 
 enum Command {
     Send { chat: String, text: String },
+    Load { chat: String, older: bool },
     Stop,
 }
 
@@ -88,10 +96,16 @@ impl Core {
                 send_failed: false,
                 local_ready: false,
                 history_write_failed: false,
-                messages: VecDeque::new(),
-                chats: VecDeque::new(),
+                messages: Vec::new(),
+                chats: Vec::new(),
+                view: String::new(),
+                more_local: false,
+                history_status: "idle",
             },
             sender: None,
+            page_size: PAGE_SIZE,
+            pending_history: BTreeMap::new(),
+            prefetched_chats: BTreeSet::new(),
         }
     }
 }
@@ -106,44 +120,48 @@ impl Snapshot {
     }
 }
 
+fn message_preview(message: &wa::Message) -> Option<String> {
+    if message.is_ephemeral() || message.is_view_once() {
+        return None;
+    }
+    if let Some(value) = message.text_content().filter(|text| !text.is_empty()) {
+        return Some(value.to_owned());
+    }
+    let body = message.get_base_message();
+    let label = if body.image_message.is_set() {
+        "图片"
+    } else if body.video_message.is_set() {
+        "视频"
+    } else if body.audio_message.is_set() {
+        "语音"
+    } else if body.document_message.is_set() {
+        "文件"
+    } else if body.sticker_message.is_set() {
+        "贴纸"
+    } else if body.contact_message.is_set() || body.contacts_array_message.is_set() {
+        "联系人"
+    } else if body.location_message.is_set() || body.live_location_message.is_set() {
+        "位置"
+    } else if body.poll_creation_message.is_set() {
+        "投票"
+    } else {
+        return None;
+    };
+    Some(
+        match message.get_caption().filter(|value| !value.is_empty()) {
+            Some(caption) => format!("[{label}] {caption}"),
+            None => format!("[{label}]"),
+        },
+    )
+}
+
 fn quoted_text(message: &wa::Message) -> String {
     message
         .context_info()
         .and_then(|context| context.quoted_message.as_option())
-        .and_then(MessageExt::text_content)
+        .and_then(message_preview)
         .map(|text| text.chars().take(160).collect())
         .unwrap_or_default()
-}
-
-fn add_message(messages: &mut VecDeque<Message>, message: Message) {
-    if messages.iter().any(|item| {
-        item.id == message.id
-            && item.chat == message.chat
-            && item.outgoing == message.outgoing
-            && (item.outgoing || item.author == message.author)
-    }) {
-        return;
-    }
-    let index = messages.partition_point(|item| item.timestamp <= message.timestamp);
-    messages.insert(index, message);
-    if messages.len() > MAX_MESSAGES {
-        messages.pop_front();
-    }
-}
-
-fn add_recent_chat(chats: &mut VecDeque<RecentChat>, mut chat: RecentChat) {
-    if let Some(index) = chats.iter().position(|item| item.id == chat.id) {
-        let previous = chats.remove(index).expect("recent chat still present");
-        if chat.title.is_empty() {
-            chat.title = previous.title;
-        }
-        chat.timestamp = chat.timestamp.max(previous.timestamp);
-    }
-    let index = chats.partition_point(|item| item.timestamp <= chat.timestamp);
-    chats.insert(index, chat);
-    if chats.len() > MAX_CHATS {
-        chats.pop_front();
-    }
 }
 
 fn update(change: impl FnOnce(&mut Snapshot)) {
@@ -197,29 +215,122 @@ fn encrypted_config(pragma: Zeroizing<String>) -> SqliteDatabaseConfig {
         .with_connection_init(move |connection| unlock_cipher(connection, &pragma))
 }
 
+fn read_view(archive: &mut RecentArchive) -> Result<(), recent::ArchiveError> {
+    let (chat, limit) = {
+        let core = CORE.lock().expect("session state");
+        (core.snapshot.view.clone(), core.page_size)
+    };
+    let (items, more) = archive.page(&chat, limit)?;
+    update(|snapshot| {
+        if snapshot.view == chat && !matches!(snapshot.status, "unlinked" | "stopping") {
+            snapshot.messages = items;
+            snapshot.more_local = more;
+        }
+    });
+    Ok(())
+}
+
 async fn record_history(
     archive: ArchiveHandle,
-    change: impl FnOnce(&mut CachedHistory) + Send + 'static,
+    batch: CachedHistory,
+    request: Option<(String, &'static str)>,
 ) {
     let _ = tokio::task::spawn_blocking(move || {
         let mut archive = archive.lock().expect("recent archive");
-        let mut history = {
+        {
             let core = CORE.lock().expect("session state");
             if matches!(core.snapshot.status, "unlinked" | "stopping") {
                 return;
             }
-            CachedHistory::from(&core.snapshot)
-        };
-        change(&mut history);
-        let failed = archive.store(&history).is_err();
-        update(|snapshot| {
-            if !matches!(snapshot.status, "unlinked" | "stopping") {
-                history.publish(snapshot);
-                snapshot.history_write_failed = failed;
-            }
+        }
+        let result = archive.store(batch).and_then(|()| {
+            let chats = archive.chats()?;
+            update(|snapshot| {
+                if !matches!(snapshot.status, "unlinked" | "stopping") {
+                    snapshot.chats = chats;
+                }
+            });
+            read_view(&mut archive)
         });
+        if let Some((request, status)) = request {
+            finish_history(&request, if result.is_ok() { status } else { "failed" });
+        }
+        update(|snapshot| snapshot.history_write_failed = result.is_err());
     })
     .await;
+}
+
+fn finish_history(request: &str, status: &'static str) {
+    let mut core = CORE.lock().expect("session state");
+    let Some((chat, _)) = core.pending_history.iter().find(|(_, id)| *id == request) else {
+        return;
+    };
+    let chat = chat.clone();
+    core.pending_history.remove(&chat);
+    if core.snapshot.view == chat {
+        core.snapshot.history_status = status;
+        core.snapshot.revision = core.snapshot.revision.wrapping_add(1);
+    }
+}
+
+struct HistoryAnchor {
+    id: String,
+    outgoing: bool,
+    timestamp: i64,
+}
+
+async fn load_chat(archive: ArchiveHandle, chat: String, older: bool) -> Option<HistoryAnchor> {
+    tokio::task::spawn_blocking(move || {
+        let mut archive = archive.lock().expect("recent archive");
+        let (limit, from_phone, prefetch) = {
+            let mut core = CORE.lock().expect("session state");
+            let changed = core.snapshot.view != chat;
+            let from_phone = older && !changed && !core.snapshot.more_local;
+            if changed {
+                core.page_size = PAGE_SIZE;
+                core.snapshot.view.clone_from(&chat);
+                core.snapshot.messages.clear();
+                core.snapshot.more_local = false;
+            } else if older {
+                core.page_size = core.page_size.saturating_add(PAGE_SIZE);
+            }
+            core.snapshot.history_status = if core.pending_history.contains_key(&chat) {
+                "loading"
+            } else {
+                "idle"
+            };
+            let prefetch = !older && !core.prefetched_chats.contains(&chat);
+            (core.page_size, from_phone, prefetch)
+        };
+        let Ok((items, more)) = archive.page(&chat, limit) else {
+            update(|snapshot| snapshot.history_status = "failed");
+            return None;
+        };
+        let need_request = !chat.is_empty()
+            && !more
+            && (from_phone || (prefetch && items.len() <= SHORT_CHAT_PREFETCH));
+        let anchor = need_request.then(|| match items.first() {
+            Some(oldest) => HistoryAnchor {
+                id: oldest.id.clone(),
+                outgoing: oldest.outgoing,
+                timestamp: oldest.timestamp,
+            },
+            // ZapFast requests from the current time when no messages were transferred.
+            None => HistoryAnchor {
+                id: String::new(),
+                outgoing: false,
+                timestamp: now(),
+            },
+        });
+        update(|snapshot| {
+            snapshot.messages = items;
+            snapshot.more_local = more;
+        });
+        anchor
+    })
+    .await
+    .ok()
+    .flatten()
 }
 
 async fn run(
@@ -242,21 +353,22 @@ async fn run(
         .iter()
         .any(|device| device.id == 1 && device.linked);
     let archive_path = path.to_str().ok_or("storage_error")?.to_owned();
-    let (archive, cached) = tokio::task::spawn_blocking(move || {
+    let (archive, chats) = tokio::task::spawn_blocking(move || {
         let mut archive = RecentArchive::open(&archive_path, &pragma).ok()?;
-        let cached = if saved_link {
-            archive.load().ok()?
+        let chats = if saved_link {
+            archive.migrate().ok()?;
+            archive.chats().ok()?
         } else {
             archive.clear().ok()?;
-            CachedHistory::default()
+            Vec::new()
         };
-        Some((Arc::new(Mutex::new(archive)), cached))
+        Some((Arc::new(Mutex::new(archive)), chats))
     })
     .await
     .map_err(|_| "storage_error")?
     .ok_or("storage_error")?;
     update(|snapshot| {
-        cached.publish(snapshot);
+        snapshot.chats = chats;
         snapshot.local_ready = saved_link;
     });
     let lifecycle_archive = Arc::clone(&archive);
@@ -300,6 +412,9 @@ async fn run(
                                 snapshot.local_ready = false;
                                 snapshot.messages.clear();
                                 snapshot.chats.clear();
+                                snapshot.view.clear();
+                                snapshot.more_local = false;
+                                snapshot.history_status = "idle";
                             }
                             Event::PairingQrCode(qr) if !client.is_logged_in() => {
                                 snapshot.status = "pairing";
@@ -325,6 +440,11 @@ async fn run(
                         }
                     });
                     if logged_out {
+                        {
+                            let mut core = CORE.lock().expect("session state");
+                            core.pending_history.clear();
+                            core.prefetched_chats.clear();
+                        }
                         let _ = tokio::task::spawn_blocking(move || {
                             let mut archive = archive.lock().expect("recent archive");
                             if archive.clear().is_err() {
@@ -336,18 +456,51 @@ async fn run(
                 }
             },
         )
-        .on_event_for(&[EventKind::HistorySync], move |event, _| {
+        .on_event_for(&[EventKind::HistorySync], move |event, client| {
             let archive = Arc::clone(&sync_archive);
             async move {
-                let Ok(Some(recent)) = tokio::task::spawn_blocking(move || match &*event {
-                    Event::HistorySync(payload) => Some(history::RecentHistory::parse(payload)),
-                    _ => None,
-                })
-                .await
+                let Ok(Some((parsed, request))) =
+                    tokio::task::spawn_blocking(move || match &*event {
+                        Event::HistorySync(payload) => Some((
+                            history::RecentHistory::parse(payload),
+                            payload.peer_data_request_session_id().map(str::to_owned),
+                        )),
+                        _ => None,
+                    })
+                    .await
                 else {
                     return;
                 };
-                record_history(archive, move |history| recent.apply(history)).await;
+                let Ok(mut recent) = parsed else {
+                    if let Some(request) = request {
+                        finish_history(&request, "failed");
+                    }
+                    return;
+                };
+                let mut result = None;
+                if let Some(request) = request {
+                    let requested = {
+                        let core = CORE.lock().expect("session state");
+                        core.pending_history
+                            .iter()
+                            .find(|(_, id)| **id == request)
+                            .map(|(chat, _)| chat.clone())
+                    };
+                    if let Some(chat) = requested {
+                        if let Ok(jid) = chat.parse::<Jid>()
+                            && let Ok(Some(pair)) = client.get_lid_pn_entry(&jid).await
+                        {
+                            let alias = if jid.is_lid() {
+                                format!("{}@s.whatsapp.net", pair.phone_number)
+                            } else {
+                                format!("{}@lid", pair.lid)
+                            };
+                            recent.apply_address_alias(&alias, &chat);
+                        }
+                        result = Some((request, recent.reply_status(&chat)));
+                    }
+                }
+                record_history(archive, recent.into_batch(), result).await;
             }
         })
         .on_message(move |ctx| {
@@ -357,29 +510,31 @@ async fn run(
                 if ctx.info.is_status_stanza || !supported_chat(&source.chat) {
                     return;
                 }
-                let Some(text) = ctx.message.text_content() else {
+                let Some(text) = message_preview(&ctx.message) else {
                     return;
                 };
-                if text.len() > MAX_TEXT_BYTES {
-                    return;
-                }
                 let message = Message {
                     id: ctx.info.id.to_string(),
-                    chat: source.chat.to_string(),
+                    chat: source.chat.to_non_ad_string(),
                     sender: ctx.info.push_name.to_string(),
                     author: if source.chat.is_group() {
                         source.sender.to_string()
                     } else {
-                        source.chat.to_string()
+                        source.chat.to_non_ad_string()
                     },
-                    text: text.to_owned(),
+                    text,
                     quote: quoted_text(&ctx.message),
                     outgoing: source.is_from_me,
                     timestamp: ctx.info.timestamp.timestamp(),
                 };
-                record_history(archive, move |history| {
-                    add_message(&mut history.messages, message)
-                })
+                record_history(
+                    archive,
+                    CachedHistory {
+                        messages: vec![message],
+                        chats: Vec::new(),
+                    },
+                    None,
+                )
                 .await;
             }
         });
@@ -398,12 +553,54 @@ async fn run(
         tokio::select! {
             _ = &mut handle => break,
             command = commands.recv() => {
-                let Some(Command::Send { chat: address, text }) = command else {
-                    let report = handle.shutdown().await;
-                    if report.shutdown.device.is_err() {
-                        return Err("storage_error");
+                let (address, text) = match command {
+                    Some(Command::Send { chat, text }) => (chat, text),
+                    Some(Command::Load { chat, older }) => {
+                        let Some(anchor) = load_chat(Arc::clone(&archive), chat.clone(), older).await else {
+                            continue;
+                        };
+                        let Ok(jid) = chat.parse::<Jid>() else { continue; };
+                        if !client.is_logged_in() {
+                            if older {
+                                update(|snapshot| snapshot.history_status = "offline");
+                            }
+                            continue;
+                        }
+                        let id = client.generate_message_id();
+                        let request = id.to_string();
+                        {
+                            let mut core = CORE.lock().expect("session state");
+                            if core.snapshot.status != "online" || core.pending_history.contains_key(&chat) {
+                                continue;
+                            }
+                            core.prefetched_chats.insert(chat.clone());
+                            core.pending_history.insert(chat, request.clone());
+                            core.snapshot.history_status = "loading";
+                            core.snapshot.revision = core.snapshot.revision.wrapping_add(1);
+                        }
+                        let client = Arc::clone(&client);
+                        tokio::spawn(async move {
+                            let result = tokio::time::timeout(Duration::from_secs(15),
+                                client.fetch_message_history_with_id(
+                                    &jid, &anchor.id, anchor.outgoing, anchor.timestamp, PHONE_BATCH, &id,
+                                )
+                            ).await;
+                            if !matches!(result, Ok(Ok(()))) {
+                                finish_history(&request, "failed");
+                            } else {
+                                tokio::time::sleep(Duration::from_secs(30)).await;
+                                finish_history(&request, "timeout");
+                            }
+                        });
+                        continue;
                     }
-                    break;
+                    _ => {
+                        let report = handle.shutdown().await;
+                        if report.shutdown.device.is_err() {
+                            return Err("storage_error");
+                        }
+                        break;
+                    }
                 };
                 let Ok(chat) = address.parse::<Jid>() else {
                     update(|snapshot| {
@@ -415,18 +612,18 @@ async fn run(
                 let result = client.send_text(chat, text.clone()).await;
                 let failed = result.is_err();
                 if let Ok(sent) = result {
-                    record_history(Arc::clone(&archive), move |history| {
-                        add_message(&mut history.messages, Message {
-                            id: sent.message_id.to_string(),
-                            chat: address,
-                            sender: String::new(),
-                            author: String::new(),
-                            text,
-                            quote: String::new(),
-                            outgoing: true,
-                            timestamp: now(),
-                        });
-                    }).await;
+                    let message = Message {
+                        id: sent.message_id.to_string(),
+                        chat: address,
+                        text,
+                        outgoing: true,
+                        timestamp: now(),
+                        ..Message::default()
+                    };
+                    record_history(Arc::clone(&archive), CachedHistory {
+                        messages: vec![message],
+                        chats: Vec::new(),
+                    }, None).await;
                 }
                 update(|snapshot| {
                     snapshot.sending = false;
@@ -479,7 +676,7 @@ pub unsafe extern "C" fn wa_start(
     if core.sender.is_some() {
         return false;
     }
-    let (sender, receiver) = mpsc::channel(1);
+    let (sender, receiver) = mpsc::channel(8);
     let worker = std::thread::Builder::new()
         .name("whatsaqq-session".into())
         .spawn(move || {
@@ -491,6 +688,8 @@ pub unsafe extern "C" fn wa_start(
                 .and_then(|runtime| runtime.block_on(run(&directory, key, phone, receiver)));
             let mut core = CORE.lock().expect("session state");
             core.sender = None;
+            core.pending_history.clear();
+            core.prefetched_chats.clear();
             if let Err(status) = result {
                 core.snapshot.set_status(status);
             } else if core.snapshot.status != "unlinked" {
@@ -532,12 +731,7 @@ pub unsafe extern "C" fn wa_send(chat: *const c_char, text: *const c_char) -> bo
     let mut core = CORE.lock().expect("session state");
     if core.snapshot.status != "online"
         || core.snapshot.sending
-        || !(core
-            .snapshot
-            .messages
-            .iter()
-            .any(|message| message.chat == chat)
-            || core.snapshot.chats.iter().any(|entry| entry.id == chat))
+        || !core.snapshot.chats.iter().any(|entry| entry.id == chat)
     {
         return false;
     }
@@ -557,6 +751,33 @@ pub unsafe extern "C" fn wa_send(chat: *const c_char, text: *const c_char) -> bo
     core.snapshot.send_failed = false;
     core.snapshot.revision = core.snapshot.revision.wrapping_add(1);
     true
+}
+
+/// Load a local chat page and request missing history from the primary phone if needed.
+///
+/// # Safety
+/// The chat must be a readable NUL-terminated UTF-8 string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn wa_load_chat(chat: *const c_char, older: bool) -> bool {
+    if chat.is_null() {
+        return false;
+    }
+    // SAFETY: The native caller keeps its buffer alive until this function returns.
+    let Ok(chat) = unsafe { CStr::from_ptr(chat) }.to_str() else {
+        return false;
+    };
+    let core = CORE.lock().expect("session state");
+    if !chat.is_empty() && !core.snapshot.chats.iter().any(|entry| entry.id == chat) {
+        return false;
+    }
+    core.sender.as_ref().is_some_and(|sender| {
+        sender
+            .try_send(Command::Load {
+                chat: chat.to_owned(),
+                older,
+            })
+            .is_ok()
+    })
 }
 
 /// Cancel the current pairing attempt or close the connection.
@@ -602,27 +823,6 @@ pub unsafe extern "C" fn wa_free(value: *mut c_char) {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn snapshot_deduplicates_replayed_messages_by_author() {
-        let mut state = Core::new().snapshot;
-        for author in ["one", "one", "two"] {
-            add_message(
-                &mut state.messages,
-                Message {
-                    id: "same-stanza".to_owned(),
-                    chat: "fixture-chat".to_owned(),
-                    sender: "same name".to_owned(),
-                    author: author.to_owned(),
-                    text: "fixture".to_owned(),
-                    quote: String::new(),
-                    outgoing: false,
-                    timestamp: 1,
-                },
-            );
-        }
-        assert_eq!(state.messages.len(), 2);
-    }
 
     #[tokio::test]
     async fn session_database_reopens_with_its_key_and_has_an_encrypted_header() {

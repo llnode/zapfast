@@ -7,6 +7,7 @@ import { conversationTime, messageClock, messageDay } from '../service/MessageTi
 
 const PAPER = '#F1F4F1';
 const FLOATING_TABS_API = 26;
+const HISTORY_LOOKAHEAD = 12;
 const WHITE = '#FFFFFF';
 const INK = '#183C47';
 const MUTED = '#4C6570';
@@ -41,10 +42,77 @@ interface ChatMessage {
   timestamp: number;
 }
 
+interface MessageRow {
+  message: ChatMessage;
+  day: string;
+}
+
+class ChatMessages implements IDataSource {
+  private items: ChatMessage[] = [];
+  private readonly listeners: Set<DataChangeListener> = new Set();
+
+  totalCount(): number {
+    return this.items.length;
+  }
+
+  getData(index: number): MessageRow {
+    const message = this.items[index];
+    const day = messageDay(message.timestamp);
+    return {
+      message: message,
+      day: index === 0 || day !== messageDay(this.items[index - 1].timestamp) ? day : ''
+    };
+  }
+
+  registerDataChangeListener(listener: DataChangeListener): void {
+    this.listeners.add(listener);
+  }
+
+  unregisterDataChangeListener(listener: DataChangeListener): void {
+    this.listeners.delete(listener);
+  }
+
+  lastKey(): string {
+    return this.key(this.items[this.items.length - 1]);
+  }
+
+  private key(message: ChatMessage | undefined): string {
+    return message ? JSON.stringify([message.id, message.outgoing, message.author]) : '';
+  }
+
+  replace(next: ChatMessage[]): void {
+    const previous = this.items;
+    this.items = next;
+    const operations: DataOperation[] = [];
+    let oldIndex = 0;
+    let added = 0;
+    for (let index = 0; index < next.length; index++) {
+      if (oldIndex < previous.length && this.key(previous[oldIndex]) === this.key(next[index])) {
+        if (added > 0) {
+          operations.push({ type: DataOperationType.ADD, index: index - added, count: added });
+          added = 0;
+        }
+        oldIndex++;
+      } else {
+        added++;
+      }
+    }
+    if (oldIndex !== previous.length) {
+      operations.splice(0, operations.length, { type: DataOperationType.RELOAD });
+    } else if (added > 0) {
+      operations.push({ type: DataOperationType.ADD, index: next.length - added, count: added });
+    }
+    if (operations.length > 0) {
+      this.listeners.forEach((listener: DataChangeListener): void => listener.onDatasetChange(operations));
+    }
+  }
+}
+
 interface RecentChat {
   id: string;
   title: string;
   timestamp: number;
+  preview: string;
 }
 
 interface Snapshot {
@@ -60,13 +128,15 @@ interface Snapshot {
   historyWriteFailed: boolean;
   messages: ChatMessage[];
   chats: RecentChat[];
+  view: string;
+  moreLocal: boolean;
+  historyStatus: string;
 }
 
 interface ChatRow {
   id: string;
   title: string;
   preview: string;
-  latestId: string;
   timestamp: number;
 }
 
@@ -82,19 +152,24 @@ struct Index {
   @State private phone: string = '';
   @State private selected: string = '';
   @State private title: string = '';
-  @State private messages: ChatMessage[] = [];
+  @State private messageCount: number = 0;
   @State private chats: ChatRow[] = [];
   @State private draft: string = '';
   @State private sending: boolean = false;
   @State private search: string = '';
   @State private tab: number = 0;
   @State private showLatest: boolean = false;
+  @State private historyStatus: string = 'idle';
+  @State private moreLocal: boolean = false;
   @State private localReady: boolean = false;
   @State private historyWriteFailed: boolean = false;
   @State private openingLocal: boolean = false;
   private triedResume: boolean = false;
   private readonly tabsMaterial: PhoneTabMaterial = new PhoneTabMaterial();
   private chatListMounted: boolean = false;
+  private firstVisibleMessage: number = 0;
+  private gestureTowardHistory: boolean = false;
+  private requestedOnGesture: boolean = false;
   private revision: number = 0;
   private expiresAt: number = 0;
   private timer: number = -1;
@@ -102,6 +177,7 @@ struct Index {
   private lastSentDraft: string = '';
   private readonly drafts: Map<string, string> = new Map();
   private readonly scroller: Scroller = new Scroller();
+  private readonly messageSource: ChatMessages = new ChatMessages();
 
   onPageShow(): void {
     if (!native || typeof native.snapshot !== 'function') {
@@ -152,6 +228,7 @@ struct Index {
     }
     const snapshot = JSON.parse(payload) as Snapshot;
     this.revision = snapshot.revision;
+    const cameOnline = this.status !== 'online' && snapshot.status === 'online';
     this.status = snapshot.status;
     this.qr = snapshot.qr;
     this.expiresAt = snapshot.expiresAt;
@@ -183,7 +260,21 @@ struct Index {
       this.draft = '';
       this.drafts.clear();
     }
-    this.updateMessages(snapshot.messages, snapshot.chats);
+    this.chats = snapshot.chats.map((chat: RecentChat): ChatRow => ({
+      id: chat.id,
+      title: chat.title || this.chatTitle(chat.id),
+      preview: chat.preview || '历史消息尚未同步',
+      timestamp: chat.timestamp
+    }));
+    if (snapshot.view === this.selected) {
+      this.historyStatus = snapshot.historyStatus;
+      this.moreLocal = snapshot.moreLocal;
+      this.updateMessages(snapshot.messages);
+      if (cameOnline && this.selected.length > 0 && !snapshot.moreLocal
+        && snapshot.historyStatus !== 'loading') {
+        this.loadHistory(false);
+      }
+    }
   }
 
   private chatTitle(id: string): string {
@@ -191,38 +282,11 @@ struct Index {
     return id.endsWith('@g.us') ? '群聊 · ' + fallback.slice(-6) : fallback;
   }
 
-  private updateMessages(all: ChatMessage[], recent: RecentChat[]): void {
-    const rows: Map<string, ChatRow> = new Map();
-    for (const chat of recent) {
-      rows.set(chat.id, {
-        id: chat.id,
-        title: chat.title || this.chatTitle(chat.id),
-        preview: '暂无可显示的文本',
-        latestId: '',
-        timestamp: chat.timestamp
-      });
-    }
-    for (let index = all.length - 1; index >= 0; index--) {
-      const message = all[index];
-      const row = rows.get(message.chat);
-      if (row !== undefined && row.latestId.length > 0) {
-        continue;
-      }
-      rows.set(message.chat, {
-        id: message.chat,
-        title: row?.title ?? this.chatTitle(message.chat),
-        preview: message.text,
-        latestId: message.id,
-        timestamp: Math.max(row?.timestamp ?? 0, message.timestamp)
-      });
-    }
-    this.chats = Array.from(rows.values())
-      .sort((first: ChatRow, second: ChatRow): number => second.timestamp - first.timestamp);
-    const next = all.filter((message: ChatMessage): boolean => message.chat === this.selected)
-      .sort((first: ChatMessage, second: ChatMessage): number => first.timestamp - second.timestamp);
-    const previousLast = this.messages[this.messages.length - 1]?.id;
-    this.messages = next;
-    if (this.chatListMounted && !this.showLatest && next.length > 0 && previousLast !== next[next.length - 1].id) {
+  private updateMessages(next: ChatMessage[]): void {
+    const previousLast = this.messageSource.lastKey();
+    this.messageSource.replace(next);
+    this.messageCount = next.length;
+    if (this.chatListMounted && !this.showLatest && next.length > 0 && previousLast !== this.messageSource.lastKey()) {
       this.scroller.scrollEdge(Edge.Bottom);
     }
   }
@@ -273,14 +337,53 @@ struct Index {
 
   private openChat(chat: ChatRow): void {
     this.chatListMounted = false;
+    this.firstVisibleMessage = 0;
+    this.gestureTowardHistory = false;
+    this.requestedOnGesture = false;
     this.showLatest = false;
     this.selected = chat.id;
     this.title = chat.title;
-    this.messages = [];
+    this.updateMessages([]);
     this.draft = this.drafts.get(chat.id) ?? '';
     this.feedback = '';
-    this.revision = 0;
-    this.refresh();
+    this.moreLocal = false;
+    this.loadHistory(false);
+  }
+
+  private loadHistory(older: boolean): void {
+    if (native.loadChat(this.selected, older)) {
+      this.historyStatus = 'loading';
+      setTimeout(() => {
+        if (this.timer >= 0) {
+          this.refresh();
+        }
+      }, 35);
+    } else {
+      this.historyStatus = 'failed';
+    }
+  }
+
+  private loadOlderWhileScrolling(): void {
+    if (this.requestedOnGesture || !this.gestureTowardHistory || this.firstVisibleMessage > HISTORY_LOOKAHEAD ||
+      this.messageCount === 0 || this.historyStatus === 'loading' ||
+      (!this.moreLocal && (this.status !== 'online' || this.historyStatus === 'unavailable'))) {
+      return;
+    }
+    this.requestedOnGesture = true;
+    this.loadHistory(true);
+  }
+
+  private historyLabel(): string {
+    switch (this.historyStatus) {
+      case 'loading': return '正在加载历史消息…';
+      case 'received': return '已收到 iPhone 的历史同步';
+      case 'empty': return 'iPhone 未返回可显示的消息';
+      case 'unavailable': return 'iPhone 没有再提供更早的消息';
+      case 'timeout': return '暂未收到 iPhone 的历史消息';
+      case 'failed': return '历史消息加载失败';
+      case 'offline': return '连接后可向 iPhone 请求历史消息';
+      default: return '历史消息尚未同步';
+    }
   }
 
   private closeChat(): void {
@@ -288,8 +391,9 @@ struct Index {
     this.showLatest = false;
     this.drafts.set(this.selected, this.draft);
     this.selected = '';
-    this.messages = [];
+    this.updateMessages([]);
     this.feedback = '';
+    native.loadChat('', false);
   }
 
   private send(): void {
@@ -339,13 +443,8 @@ struct Index {
         chat.preview.toLowerCase().includes(term)));
   }
 
-  private dayDivider(message: ChatMessage, index: number): string {
-    const day = messageDay(message.timestamp);
-    return index === 0 || day !== messageDay(this.messages[index - 1].timestamp) ? day : '';
-  }
-
   private scrollToLatest(): void {
-    if (this.messages.length > 0) {
+    if (this.messageCount > 0) {
       this.scroller.scrollEdge(Edge.Bottom);
     }
     this.showLatest = false;
@@ -482,7 +581,7 @@ struct Index {
                 .padding({ top: 10, bottom: 10, left: 12, right: 12 })
                 .backgroundColor(WHITE).onClick(() => this.openChat(chat));
             }
-          }, (chat: ChatRow): string => JSON.stringify([chat.id, chat.latestId, chat.title, chat.timestamp]));
+          }, (chat: ChatRow): string => JSON.stringify([chat.id, chat.title, chat.timestamp, chat.preview]));
         }.layoutWeight(1).width('100%').padding({ left: 8, right: 8 })
           .contentEndOffset(deviceInfo.sdkApiVersion >= FLOATING_TABS_API ? 80 : 0)
           .divider({ strokeWidth: 1, color: LINE, startMargin: 66, endMargin: 12 })
@@ -556,55 +655,90 @@ struct Index {
   @Builder
   private chat() {
     Stack({ alignContent: Alignment.BottomEnd }) {
-      List({ space: 6, scroller: this.scroller, initialIndex: Math.max(0, this.messages.length - 1) }) {
-        ForEach(this.messages, (message: ChatMessage, index: number) => {
+      if (this.messageCount > 0) {
+        List({ space: 6, scroller: this.scroller, initialIndex: this.messageCount }) {
           ListItem() {
-            Column({ space: 10 }) {
-              if (this.dayDivider(message, index).length > 0) {
-                Text(this.dayDivider(message, index))
-                  .fontSize(12).fontWeight(FontWeight.Medium).fontColor(MUTED)
-                  .padding({ left: 10, right: 10, top: 4, bottom: 4 })
-                  .backgroundColor(AVATAR_BG).borderRadius(7).margin({ top: 9, bottom: 3 });
-              }
-              Row() {
-                Column({ space: 4 }) {
-                  if (!message.outgoing && message.chat.endsWith('@g.us') && message.sender.length > 0) {
-                    Text(message.sender).fontSize(12).fontWeight(FontWeight.Bold).fontColor(INK);
-                  }
-                  if (message.quote.length > 0) {
-                    Column({ space: 4 }) {
-                      Text('引用消息').fontSize(11).fontWeight(FontWeight.Bold).fontColor(INK);
-                      Text(message.quote).fontSize(13).fontColor(MUTED).maxLines(2)
-                        .textOverflow({ overflow: TextOverflow.Ellipsis });
-                    }.alignItems(HorizontalAlign.Start).padding({ left: 9, right: 9, top: 6, bottom: 6 })
-                      .backgroundColor('#E2EFEB').borderRadius(6);
-                  }
-                  Text(message.text).fontSize(16).fontColor(INK).copyOption(CopyOptions.LocalDevice);
-                  if (message.timestamp > 0) {
-                    Text(messageClock(message.timestamp)).fontSize(11).fontColor(MUTED)
-                      .alignSelf(ItemAlign.End);
-                  }
-                }.alignItems(HorizontalAlign.Start).constraintSize({ maxWidth: '83%' })
-                  .padding({ top: 8, left: 12, right: 12, bottom: 7 })
-                  .backgroundColor(message.outgoing ? MINT : WHITE)
-                  .borderRadius(message.outgoing
-                    ? { topLeft: 15, topRight: 15, bottomLeft: 15, bottomRight: 4 }
-                    : { topLeft: 15, topRight: 15, bottomLeft: 4, bottomRight: 15 });
-              }.width('100%').justifyContent(message.outgoing ? FlexAlign.End : FlexAlign.Start);
-            }.width('100%');
+            if (this.historyStatus !== 'idle' && this.historyStatus !== 'received') {
+              Text(this.historyLabel()).fontSize(12).fontColor(MUTED)
+                .width('100%').textAlign(TextAlign.Center).padding({ top: 8, bottom: 8 });
+            }
           }
-        }, (message: ChatMessage, index: number): string =>
-          JSON.stringify([message.id, message.outgoing, message.author, this.dayDivider(message, index)]));
-      }.width('100%').height('100%').padding({ left: 13, right: 13, top: 8, bottom: 12 })
-        .scrollBar(BarState.Off)
-        .onAppear(() => {
-          this.chatListMounted = true;
-          this.scrollToLatest();
-        })
-        .onDisAppear(() => { this.chatListMounted = false; })
-        .onScrollIndex((_start: number, end: number) => {
-          this.showLatest = end >= 0 && end < this.messages.length - 1;
-        });
+          LazyForEach(this.messageSource, (row: MessageRow) => {
+            ListItem() {
+              Column({ space: 10 }) {
+                if (row.day.length > 0) {
+                  Text(row.day)
+                    .fontSize(12).fontWeight(FontWeight.Medium).fontColor(MUTED)
+                    .padding({ left: 10, right: 10, top: 4, bottom: 4 })
+                    .backgroundColor(AVATAR_BG).borderRadius(7).margin({ top: 9, bottom: 3 });
+                }
+                Row() {
+                  Column({ space: 4 }) {
+                    if (!row.message.outgoing && row.message.chat.endsWith('@g.us') && row.message.sender.length > 0) {
+                      Text(row.message.sender).fontSize(12).fontWeight(FontWeight.Bold).fontColor(INK);
+                    }
+                    if (row.message.quote.length > 0) {
+                      Column({ space: 4 }) {
+                        Text('引用消息').fontSize(11).fontWeight(FontWeight.Bold).fontColor(INK);
+                        Text(row.message.quote).fontSize(13).fontColor(MUTED).maxLines(2)
+                          .textOverflow({ overflow: TextOverflow.Ellipsis });
+                      }.alignItems(HorizontalAlign.Start).padding({ left: 9, right: 9, top: 6, bottom: 6 })
+                        .backgroundColor('#E2EFEB').borderRadius(6);
+                    }
+                    Text(row.message.text).fontSize(16).fontColor(INK).copyOption(CopyOptions.LocalDevice);
+                    if (row.message.timestamp > 0) {
+                      Text(messageClock(row.message.timestamp)).fontSize(11).fontColor(MUTED)
+                        .alignSelf(ItemAlign.End);
+                    }
+                  }.alignItems(HorizontalAlign.Start).constraintSize({ maxWidth: '83%' })
+                    .padding({ top: 8, left: 12, right: 12, bottom: 7 })
+                    .backgroundColor(row.message.outgoing ? MINT : WHITE)
+                    .borderRadius(row.message.outgoing
+                      ? { topLeft: 15, topRight: 15, bottomLeft: 15, bottomRight: 4 }
+                      : { topLeft: 15, topRight: 15, bottomLeft: 4, bottomRight: 15 });
+                }.width('100%').justifyContent(row.message.outgoing ? FlexAlign.End : FlexAlign.Start);
+              }.width('100%');
+            }
+          }, (row: MessageRow): string =>
+            JSON.stringify([row.message.id, row.message.outgoing, row.message.author, row.day]));
+        }.width('100%').height('100%').padding({ left: 13, right: 13, top: 8, bottom: 12 })
+          .cachedCount(7)
+          .scrollBar(BarState.Off)
+          .maintainVisibleContentPosition(true)
+          .edgeEffect(EdgeEffect.Spring, { alwaysEnabled: true })
+          .onScrollStart(() => {
+            this.gestureTowardHistory = false;
+            this.requestedOnGesture = false;
+          })
+          .onWillScroll((offset: number, _state: ScrollState, source: ScrollSource) => {
+            this.gestureTowardHistory = offset < 0 && (source === ScrollSource.DRAG ||
+              source === ScrollSource.FLING || source === ScrollSource.OTHER_USER_INPUT);
+            this.loadOlderWhileScrolling();
+          })
+          .onAppear(() => {
+            this.chatListMounted = true;
+            this.scrollToLatest();
+          })
+          .onDisAppear(() => { this.chatListMounted = false; })
+          .onScrollIndex((start: number, end: number) => {
+            this.firstVisibleMessage = start;
+            this.showLatest = end >= 0 && end < this.messageCount;
+            this.loadOlderWhileScrolling();
+          });
+      }
+      if (this.messageCount === 0) {
+        Column({ space: 10 }) {
+          if (this.historyStatus === 'loading') {
+            LoadingProgress().width(24).height(24).color(INK);
+          }
+          Text(this.historyLabel()).fontSize(14).fontColor(MUTED);
+          if (this.historyStatus !== 'loading' && this.status === 'online') {
+            Button('从 iPhone 加载历史')
+              .fontSize(13).fontColor(INK).backgroundColor(WHITE)
+              .onClick(() => this.loadHistory(true));
+          }
+        }.width('100%').height('100%').justifyContent(FlexAlign.Center).hitTestBehavior(HitTestMode.Transparent);
+      }
       if (this.showLatest) {
         Button({ type: ButtonType.Circle }) {
           SymbolGlyph($r('sys.symbol.arrow_down')).fontSize(19).fontColor([INK]);
