@@ -376,11 +376,17 @@ struct Index {
     }
   }
 
+  private async sessionDirectory(filesDir: string): Promise<string> {
+    const active = filesDir + '/active-session';
+    return await fileIo.access(active + '/session.db') ? active : filesDir;
+  }
+
   private async resumeSavedSession(): Promise<void> {
     const context = this.getUIContext().getHostContext() as common.UIAbilityContext;
     this.openingLocal = true;
     try {
-      if (await fileIo.access(context.filesDir + '/session.db')) {
+      const directory = await this.sessionDirectory(context.filesDir);
+      if (await fileIo.access(directory + '/session.db')) {
         await this.connect();
       }
     } catch (_) {
@@ -402,9 +408,10 @@ struct Index {
     this.starting = true;
     this.feedback = '';
     try {
-      const key = await loadSessionKey(context.filesDir);
+      const directory = await this.sessionDirectory(context.filesDir);
+      const key = await loadSessionKey(directory);
       try {
-        if (!native.start(context.filesDir, key, number)) {
+        if (!native.start(directory, key, number)) {
           this.feedback = '无法启动连接，请重试。';
         } else {
           this.phone = '';

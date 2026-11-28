@@ -6,7 +6,9 @@ use diesel::prelude::*;
 use diesel::sql_types::{BigInt, Binary, Text};
 use serde::Deserialize;
 use std::error::Error;
+use std::path::Path;
 use std::sync::{Arc, Mutex};
+use std::time::{SystemTime, UNIX_EPOCH};
 use zeroize::Zeroizing;
 
 pub(super) type ArchiveError = Box<dyn Error + Send + Sync>;
@@ -372,6 +374,68 @@ impl RecentArchive {
         Ok((items, more))
     }
 
+    pub(super) fn retain_before_pairing(
+        &mut self,
+        directory: &Path,
+        pragma: &str,
+    ) -> Result<(), ArchiveError> {
+        let original = self.counts()?;
+        if original == (0, 0) {
+            return Ok(());
+        }
+
+        let nonce = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
+        let pending = directory.join(format!("retained-history-{nonce}.pending"));
+        let retained = directory.join(format!("retained-history-{nonce}.db"));
+        let key = pragma
+            .strip_prefix("PRAGMA key = \"")
+            .and_then(|value| value.strip_suffix('"'))
+            .ok_or("missing archive encryption key")?;
+        let pending_path = pending.to_str().ok_or("invalid archive backup path")?;
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&pending)?;
+        let result = (|| -> Result<(), ArchiveError> {
+            diesel::sql_query("ATTACH DATABASE ? AS retained KEY ?")
+                .bind::<Text, _>(pending_path)
+                .bind::<Text, _>(key)
+                .execute(&mut self.connection)?;
+            let export = diesel::sql_query("SELECT sqlcipher_export('retained')")
+                .execute(&mut self.connection);
+            let detach = self.connection.batch_execute("DETACH DATABASE retained");
+            export?;
+            detach?;
+            let mut backup = Self::open(pending_path, pragma)?;
+            if backup.counts()? != original {
+                return Err("retained history verification failed".into());
+            }
+            drop(backup);
+            std::fs::File::open(&pending)?.sync_all()?;
+            std::fs::rename(&pending, &retained)?;
+            std::fs::File::open(directory)?.sync_all()?;
+            Ok(())
+        })();
+        result?;
+        self.clear()
+    }
+
+    fn counts(&mut self) -> QueryResult<(i64, i64)> {
+        #[derive(diesel::QueryableByName)]
+        struct Counts {
+            #[diesel(sql_type = BigInt)]
+            chats: i64,
+            #[diesel(sql_type = BigInt)]
+            messages: i64,
+        }
+        let counts: Counts = diesel::sql_query(
+            "SELECT (SELECT COUNT(*) FROM whatsaqq_conversations) AS chats,
+                    (SELECT COUNT(*) FROM whatsaqq_messages) AS messages",
+        )
+        .get_result(&mut self.connection)?;
+        Ok((counts.chats, counts.messages))
+    }
+
     pub(super) fn clear(&mut self) -> Result<(), ArchiveError> {
         self.connection
             .transaction::<_, ArchiveError, _>(|connection| {
@@ -479,6 +543,39 @@ mod tests {
         assert_eq!(page[1].delivery, 3);
         assert_eq!(page[1].group_read, 1);
         assert_eq!(page[1].group_delivered, 1);
+    }
+
+    #[test]
+    fn pairing_after_unlink_keeps_a_verified_encrypted_backup() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("session.db");
+        let key = key_pragma(&[42; 32]);
+        let mut archive = RecentArchive::open(path.to_str().unwrap(), &key).unwrap();
+        archive
+            .store(CachedHistory {
+                messages: vec![message("retained-chat", 1)],
+                ..CachedHistory::default()
+            })
+            .unwrap();
+        archive.retain_before_pairing(dir.path(), &key).unwrap();
+        assert!(archive.chats().unwrap().is_empty());
+        let paths: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|item| item.unwrap().path())
+            .filter(|item| {
+                item.file_name()
+                    .unwrap()
+                    .to_string_lossy()
+                    .starts_with("retained-history-")
+            })
+            .collect();
+        assert_eq!(paths.len(), 1);
+        assert!(RecentArchive::open(paths[0].to_str().unwrap(), &key_pragma(&[43; 32])).is_err());
+        let mut backup = RecentArchive::open(paths[0].to_str().unwrap(), &key).unwrap();
+        let (saved, _) = backup.page("retained-chat", 1).unwrap();
+        assert_eq!(saved[0].text, "Fixture private text 1");
+        archive.retain_before_pairing(dir.path(), &key).unwrap();
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 2);
     }
 
     #[test]

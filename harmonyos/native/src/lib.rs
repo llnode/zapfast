@@ -728,11 +728,12 @@ async fn run(
     let archive_path = path.to_str().ok_or("storage_error")?.to_owned();
     let (archive, chats) = tokio::task::spawn_blocking(move || {
         let mut archive = RecentArchive::open(&archive_path, &pragma).ok()?;
+        archive.migrate().ok()?;
         let chats = if saved_link {
-            archive.migrate().ok()?;
             archive.chats().ok()?
         } else {
-            archive.clear().ok()?;
+            let directory = Path::new(&archive_path).parent()?;
+            archive.retain_before_pairing(directory, &pragma).ok()?;
             Vec::new()
         };
         Some((Arc::new(Mutex::new(archive)), chats))
@@ -744,7 +745,6 @@ async fn run(
         snapshot.chats = chats;
         snapshot.local_ready = saved_link;
     });
-    let lifecycle_archive = Arc::clone(&archive);
     let sync_archive = Arc::clone(&archive);
     let inbound_archive = Arc::clone(&archive);
     let metadata_archive = Arc::clone(&archive);
@@ -763,83 +763,72 @@ async fn run(
                 EventKind::PairingCodeError,
                 EventKind::PairingQrCodesExhausted,
             ],
-            move |event, client| {
-                let archive = Arc::clone(&lifecycle_archive);
-                async move {
-                    let logged_out = matches!(&*event, Event::LoggedOut(_));
-                    update(|snapshot| {
-                        if snapshot.status == "stopping" && !matches!(&*event, Event::LoggedOut(_))
+            move |event, client| async move {
+                let logged_out = matches!(&*event, Event::LoggedOut(_));
+                update(|snapshot| {
+                    if snapshot.status == "stopping" && !matches!(&*event, Event::LoggedOut(_)) {
+                        return;
+                    }
+                    match &*event {
+                        Event::Connected(_) if client.is_logged_in() => {
+                            snapshot.set_status("online");
+                            snapshot.local_ready = true;
+                            publish_account(snapshot, &client);
+                        }
+                        Event::SelfPushNameUpdated(event) => {
+                            snapshot.account_name.clone_from(&event.new_name);
+                        }
+                        Event::Disconnected(_)
+                            if !client.is_logged_in() && snapshot.status != "unlinked" =>
                         {
-                            return;
+                            snapshot.set_status("reconnecting");
                         }
-                        match &*event {
-                            Event::Connected(_) if client.is_logged_in() => {
-                                snapshot.set_status("online");
-                                snapshot.local_ready = true;
-                                publish_account(snapshot, &client);
-                            }
-                            Event::SelfPushNameUpdated(event) => {
-                                snapshot.account_name.clone_from(&event.new_name);
-                            }
-                            Event::Disconnected(_)
-                                if !client.is_logged_in() && snapshot.status != "unlinked" =>
-                            {
-                                snapshot.set_status("reconnecting");
-                            }
-                            Event::LoggedOut(_) => {
-                                snapshot.set_status("unlinked");
-                                snapshot.local_ready = false;
-                                snapshot.messages.clear();
-                                snapshot.chats.clear();
-                                snapshot.view.clear();
-                                snapshot.more_local = false;
-                                snapshot.history_status = "idle";
-                                snapshot.history_backfill = 0;
-                                snapshot.avatars.clear();
-                                snapshot.account_name.clear();
-                                snapshot.account_phone.clear();
-                                snapshot.account_lid.clear();
-                                snapshot.group_info = None;
-                                snapshot.group_info_failed = false;
-                            }
-                            Event::PairingQrCode(qr) if !client.is_logged_in() => {
-                                snapshot.status = "pairing";
-                                snapshot.local_ready = false;
-                                snapshot.qr.clone_from(&qr.code);
-                            }
-                            Event::PairingCode(code) if !client.is_logged_in() => {
-                                snapshot.status = "pairing";
-                                snapshot.code.clone_from(&code.code);
-                                snapshot.expires_at = now() + code.timeout.as_secs() as i64;
-                            }
-                            Event::PairingCodeRefresh(_) if !client.is_logged_in() => {
-                                snapshot.code.clear();
-                                snapshot.expires_at = 0;
-                            }
-                            Event::PairingCodeError(_) if !client.is_logged_in() => {
-                                snapshot.pairing_error = true
-                            }
-                            Event::PairingQrCodesExhausted(_) if !client.is_logged_in() => {
-                                snapshot.qr.clear()
-                            }
-                            _ => {}
+                        Event::LoggedOut(_) => {
+                            snapshot.set_status("unlinked");
+                            snapshot.local_ready = false;
+                            snapshot.messages.clear();
+                            snapshot.chats.clear();
+                            snapshot.view.clear();
+                            snapshot.more_local = false;
+                            snapshot.history_status = "idle";
+                            snapshot.history_backfill = 0;
+                            snapshot.avatars.clear();
+                            snapshot.account_name.clear();
+                            snapshot.account_phone.clear();
+                            snapshot.account_lid.clear();
+                            snapshot.group_info = None;
+                            snapshot.group_info_failed = false;
                         }
-                    });
-                    if logged_out {
-                        {
-                            let mut core = CORE.lock().expect("session state");
-                            core.pending_history.clear();
-                            core.prefetched_chats.clear();
-                            core.background_history.clear();
-                            core.avatar_pending.clear();
+                        Event::PairingQrCode(qr) if !client.is_logged_in() => {
+                            snapshot.status = "pairing";
+                            snapshot.local_ready = false;
+                            snapshot.qr.clone_from(&qr.code);
                         }
-                        let _ = tokio::task::spawn_blocking(move || {
-                            let mut archive = archive.lock().expect("recent archive");
-                            if archive.clear().is_err() {
-                                update(|snapshot| snapshot.history_write_failed = true);
-                            }
-                        })
-                        .await;
+                        Event::PairingCode(code) if !client.is_logged_in() => {
+                            snapshot.status = "pairing";
+                            snapshot.code.clone_from(&code.code);
+                            snapshot.expires_at = now() + code.timeout.as_secs() as i64;
+                        }
+                        Event::PairingCodeRefresh(_) if !client.is_logged_in() => {
+                            snapshot.code.clear();
+                            snapshot.expires_at = 0;
+                        }
+                        Event::PairingCodeError(_) if !client.is_logged_in() => {
+                            snapshot.pairing_error = true
+                        }
+                        Event::PairingQrCodesExhausted(_) if !client.is_logged_in() => {
+                            snapshot.qr.clear()
+                        }
+                        _ => {}
+                    }
+                });
+                if logged_out {
+                    {
+                        let mut core = CORE.lock().expect("session state");
+                        core.pending_history.clear();
+                        core.prefetched_chats.clear();
+                        core.background_history.clear();
+                        core.avatar_pending.clear();
                     }
                 }
             },
