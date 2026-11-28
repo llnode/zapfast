@@ -1,0 +1,4 @@
+export function start(directory: string, key: Uint8Array, phone: string): boolean;
+export function stop(): boolean;
+export function snapshot(revision: number): string;
+export function send(chat: string, text: string): boolean;

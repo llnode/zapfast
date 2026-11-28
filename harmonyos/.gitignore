@@ -1,0 +1,10 @@
+.hvigor/
+.idea/
+.ohos/
+build/
+entry/libs/
+local.properties
+node_modules/
+oh_modules/
+signing/
+target/
