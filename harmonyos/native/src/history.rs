@@ -1,7 +1,8 @@
 //! Consume the recent conversation snapshot sent by the primary device.
 
 use super::{
-    MAX_TEXT_BYTES, Message, RecentChat, Snapshot, add_message, add_recent_chat, supported_chat,
+    MAX_TEXT_BYTES, Message, RecentChat, Snapshot, add_message, add_recent_chat, quoted_text,
+    supported_chat,
 };
 use std::collections::VecDeque;
 use whatsapp_rust::prelude::{Jid, MessageExt, wa};
@@ -50,11 +51,10 @@ impl RecentHistory {
             {
                 continue;
             }
-            let Some(text) = info
-                .message
-                .as_option()
-                .and_then(|body| body.text_content())
-            else {
+            let Some(body) = info.message.as_option() else {
+                continue;
+            };
+            let Some(text) = body.text_content() else {
                 continue;
             };
             if text.len() > MAX_TEXT_BYTES {
@@ -76,6 +76,7 @@ impl RecentHistory {
                         chat.clone()
                     },
                     text: text.to_owned(),
+                    quote: quoted_text(body),
                     outgoing: key.from_me.unwrap_or(false),
                     timestamp: i64::try_from(sent_at).unwrap_or(0),
                 },

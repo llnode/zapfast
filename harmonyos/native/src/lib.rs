@@ -12,7 +12,7 @@ use std::sync::{Mutex, Once};
 use std::time::{SystemTime, UNIX_EPOCH};
 use tokio::sync::mpsc;
 use whatsapp_rust::pair_code::PairCodeOptions;
-use whatsapp_rust::prelude::{Bot, Event, EventKind, Jid, MessageExt};
+use whatsapp_rust::prelude::{Bot, Event, EventKind, Jid, MessageExt, wa};
 use whatsapp_rust::wacore::store::DevicePropsOverride;
 use whatsapp_rust::wacore_binary::JidExt;
 use whatsapp_rust_sqlite_storage::{SqliteDatabase, SqliteDatabaseConfig};
@@ -32,6 +32,7 @@ struct Message {
     sender: String,
     author: String,
     text: String,
+    quote: String,
     outgoing: bool,
     timestamp: i64,
 }
@@ -100,6 +101,15 @@ impl Snapshot {
     fn add_message(&mut self, message: Message) {
         add_message(&mut self.messages, message);
     }
+}
+
+fn quoted_text(message: &wa::Message) -> String {
+    message
+        .context_info()
+        .and_then(|context| context.quoted_message.as_option())
+        .and_then(MessageExt::text_content)
+        .map(|text| text.chars().take(160).collect())
+        .unwrap_or_default()
 }
 
 fn add_message(messages: &mut VecDeque<Message>, message: Message) {
@@ -284,6 +294,7 @@ async fn run(
                         source.chat.to_string()
                     },
                     text: text.to_owned(),
+                    quote: quoted_text(&ctx.message),
                     outgoing: source.is_from_me,
                     timestamp: ctx.info.timestamp.timestamp(),
                 })
@@ -329,6 +340,7 @@ async fn run(
                             sender: String::new(),
                             author: String::new(),
                             text,
+                            quote: String::new(),
                             outgoing: true,
                             timestamp: now(),
                         });
@@ -515,6 +527,7 @@ mod tests {
                 sender: "same name".to_owned(),
                 author: author.to_owned(),
                 text: "fixture".to_owned(),
+                quote: String::new(),
                 outgoing: false,
                 timestamp: 1,
             });

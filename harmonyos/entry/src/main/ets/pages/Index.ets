@@ -17,6 +17,7 @@ interface ChatMessage {
   sender: string;
   author: string;
   text: string;
+  quote: string;
   outgoing: boolean;
   timestamp: number;
 }
@@ -500,6 +501,14 @@ struct Index {
                 Column({ space: 4 }) {
                   if (!message.outgoing && message.chat.endsWith('@g.us') && message.sender.length > 0) {
                     Text(message.sender).fontSize(12).fontWeight(FontWeight.Bold).fontColor(INK);
+                  }
+                  if (message.quote.length > 0) {
+                    Column({ space: 4 }) {
+                      Text('引用消息').fontSize(11).fontWeight(FontWeight.Bold).fontColor(INK);
+                      Text(message.quote).fontSize(13).fontColor(MUTED).maxLines(2)
+                        .textOverflow({ overflow: TextOverflow.Ellipsis });
+                    }.alignItems(HorizontalAlign.Start).padding({ left: 9, right: 9, top: 6, bottom: 6 })
+                      .backgroundColor('#E2EFEB').borderRadius(6);
                   }
                   Text(message.text).fontSize(16).fontColor(INK).copyOption(CopyOptions.LocalDevice);
                   if (message.timestamp > 0) {
