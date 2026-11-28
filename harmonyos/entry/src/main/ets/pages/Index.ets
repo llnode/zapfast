@@ -18,6 +18,12 @@ interface ChatMessage {
   timestamp: number;
 }
 
+interface RecentChat {
+  id: string;
+  title: string;
+  timestamp: number;
+}
+
 interface Snapshot {
   revision: number;
   status: string;
@@ -28,6 +34,7 @@ interface Snapshot {
   sending: boolean;
   sendFailed: boolean;
   messages: ChatMessage[];
+  chats: RecentChat[];
 }
 
 interface ChatRow {
@@ -35,6 +42,7 @@ interface ChatRow {
   title: string;
   preview: string;
   latestId: string;
+  timestamp: number;
 }
 
 @Entry
@@ -131,25 +139,41 @@ struct Index {
       this.draft = '';
       this.drafts.clear();
     }
-    this.updateMessages(snapshot.messages);
+    this.updateMessages(snapshot.messages, snapshot.chats);
   }
 
-  private updateMessages(all: ChatMessage[]): void {
+  private chatTitle(id: string): string {
+    const fallback = id.split('@')[0];
+    return id.endsWith('@g.us') ? '群聊 · ' + fallback.slice(-6) : fallback;
+  }
+
+  private updateMessages(all: ChatMessage[], recent: RecentChat[]): void {
     const rows: Map<string, ChatRow> = new Map();
+    for (const chat of recent) {
+      rows.set(chat.id, {
+        id: chat.id,
+        title: chat.title || this.chatTitle(chat.id),
+        preview: '暂无可显示的文本',
+        latestId: '',
+        timestamp: chat.timestamp
+      });
+    }
     for (let index = all.length - 1; index >= 0; index--) {
       const message = all[index];
       const row = rows.get(message.chat);
-      if (row === undefined) {
-        const fallback = message.chat.split('@')[0];
-        rows.set(message.chat, {
-          id: message.chat,
-          title: message.chat.endsWith('@g.us') ? '群聊 · ' + fallback.slice(-6) : fallback,
-          preview: message.text,
-          latestId: message.id
-        });
+      if (row !== undefined && row.latestId.length > 0) {
+        continue;
       }
+      rows.set(message.chat, {
+        id: message.chat,
+        title: row?.title ?? this.chatTitle(message.chat),
+        preview: message.text,
+        latestId: message.id,
+        timestamp: Math.max(row?.timestamp ?? 0, message.timestamp)
+      });
     }
-    this.chats = Array.from(rows.values());
+    this.chats = Array.from(rows.values())
+      .sort((first: ChatRow, second: ChatRow): number => second.timestamp - first.timestamp);
     const next = all.filter((message: ChatMessage): boolean => message.chat === this.selected)
       .sort((first: ChatMessage, second: ChatMessage): number => first.timestamp - second.timestamp);
     const previousLast = this.messages[this.messages.length - 1]?.id;
@@ -311,8 +335,8 @@ struct Index {
   private conversationList() {
     if (this.chats.length === 0) {
       Column({ space: 8 }) {
-        Text('等待消息').fontSize(22).fontWeight(FontWeight.Bold).fontColor(INK);
-        Text('收到文本后，会话将显示在这里。').fontSize(15).fontColor(MUTED);
+        Text('暂无会话').fontSize(22).fontWeight(FontWeight.Bold).fontColor(INK);
+        Text('近期会话和新消息将在同步后显示。').fontSize(15).fontColor(MUTED);
       }.layoutWeight(1).width('100%').justifyContent(FlexAlign.Center);
     } else {
       List({ space: 2 }) {
@@ -325,7 +349,7 @@ struct Index {
             }.alignItems(HorizontalAlign.Start).width('100%').padding(16).backgroundColor(WHITE)
               .borderRadius(12).onClick(() => this.openChat(chat));
           }
-        }, (chat: ChatRow): string => JSON.stringify([chat.id, chat.latestId]));
+        }, (chat: ChatRow): string => JSON.stringify([chat.id, chat.latestId, chat.title]));
       }.layoutWeight(1).width('100%').padding(12);
     }
   }

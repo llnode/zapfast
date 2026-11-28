@@ -1,5 +1,7 @@
 //! In-process companion session for the HarmonyOS application.
 
+mod history;
+
 use diesel::RunQueryDsl;
 use serde::Serialize;
 use std::collections::VecDeque;
@@ -16,6 +18,7 @@ use whatsapp_rust::wacore_binary::JidExt;
 use whatsapp_rust_sqlite_storage::{SqliteDatabase, SqliteDatabaseConfig};
 use zeroize::Zeroizing;
 
+const MAX_CHATS: usize = 100;
 const MAX_MESSAGES: usize = 250;
 const MAX_TEXT_BYTES: usize = 16_384;
 static CORE: Mutex<Core> = Mutex::new(Core::new());
@@ -34,6 +37,13 @@ struct Message {
 }
 
 #[derive(Serialize)]
+struct RecentChat {
+    id: String,
+    title: String,
+    timestamp: i64,
+}
+
+#[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct Snapshot {
     revision: u32,
@@ -45,6 +55,7 @@ struct Snapshot {
     sending: bool,
     send_failed: bool,
     messages: VecDeque<Message>,
+    chats: VecDeque<RecentChat>,
 }
 
 struct Core {
@@ -70,6 +81,7 @@ impl Core {
                 sending: false,
                 send_failed: false,
                 messages: VecDeque::new(),
+                chats: VecDeque::new(),
             },
             sender: None,
         }
@@ -86,18 +98,38 @@ impl Snapshot {
     }
 
     fn add_message(&mut self, message: Message) {
-        if self.messages.iter().any(|item| {
-            item.id == message.id
-                && item.chat == message.chat
-                && item.outgoing == message.outgoing
-                && (item.outgoing || item.author == message.author)
-        }) {
-            return;
+        add_message(&mut self.messages, message);
+    }
+}
+
+fn add_message(messages: &mut VecDeque<Message>, message: Message) {
+    if messages.iter().any(|item| {
+        item.id == message.id
+            && item.chat == message.chat
+            && item.outgoing == message.outgoing
+            && (item.outgoing || item.author == message.author)
+    }) {
+        return;
+    }
+    let index = messages.partition_point(|item| item.timestamp <= message.timestamp);
+    messages.insert(index, message);
+    if messages.len() > MAX_MESSAGES {
+        messages.pop_front();
+    }
+}
+
+fn add_recent_chat(chats: &mut VecDeque<RecentChat>, mut chat: RecentChat) {
+    if let Some(index) = chats.iter().position(|item| item.id == chat.id) {
+        let previous = chats.remove(index).expect("recent chat still present");
+        if chat.title.is_empty() {
+            chat.title = previous.title;
         }
-        self.messages.push_back(message);
-        if self.messages.len() > MAX_MESSAGES {
-            self.messages.pop_front();
-        }
+        chat.timestamp = chat.timestamp.max(previous.timestamp);
+    }
+    let index = chats.partition_point(|item| item.timestamp <= chat.timestamp);
+    chats.insert(index, chat);
+    if chats.len() > MAX_CHATS {
+        chats.pop_front();
     }
 }
 
@@ -185,6 +217,7 @@ async fn run(
                         Event::LoggedOut(_) => {
                             snapshot.set_status("unlinked");
                             snapshot.messages.clear();
+                            snapshot.chats.clear();
                         }
                         Event::PairingQrCode(qr) if !client.is_logged_in() => {
                             snapshot.status = "pairing";
@@ -210,6 +243,21 @@ async fn run(
                 });
             },
         )
+        .on_event_for(&[EventKind::HistorySync], |event, _| async move {
+            let Ok(Some(recent)) = tokio::task::spawn_blocking(move || match &*event {
+                Event::HistorySync(payload) => Some(history::RecentHistory::parse(payload)),
+                _ => None,
+            })
+            .await
+            else {
+                return;
+            };
+            update(|snapshot| {
+                if snapshot.status != "unlinked" && snapshot.status != "stopping" {
+                    recent.apply(snapshot);
+                }
+            });
+        })
         .on_message(|ctx| async move {
             let source = &ctx.info.source;
             if ctx.info.is_status_stanza || !supported_chat(&source.chat) {
@@ -230,7 +278,11 @@ async fn run(
                     id: ctx.info.id.to_string(),
                     chat: source.chat.to_string(),
                     sender,
-                    author: source.sender.to_string(),
+                    author: if source.chat.is_group() {
+                        source.sender.to_string()
+                    } else {
+                        source.chat.to_string()
+                    },
                     text: text.to_owned(),
                     outgoing: source.is_from_me,
                     timestamp: ctx.info.timestamp.timestamp(),
@@ -382,11 +434,12 @@ pub unsafe extern "C" fn wa_send(chat: *const c_char, text: *const c_char) -> bo
     let mut core = CORE.lock().expect("session state");
     if core.snapshot.status != "online"
         || core.snapshot.sending
-        || !core
+        || !(core
             .snapshot
             .messages
             .iter()
             .any(|message| message.chat == chat)
+            || core.snapshot.chats.iter().any(|entry| entry.id == chat))
     {
         return false;
     }
