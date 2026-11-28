@@ -1,14 +1,16 @@
 //! In-process companion session for the HarmonyOS application.
 
 mod history;
+mod recent;
 
-use diesel::RunQueryDsl;
-use serde::Serialize;
+use diesel::{RunQueryDsl, SqliteConnection};
+use recent::{ArchiveHandle, CachedHistory, RecentArchive};
+use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
 use std::ffi::{CStr, CString, c_char};
 use std::fmt::Write;
 use std::path::Path;
-use std::sync::{Mutex, Once};
+use std::sync::{Arc, Mutex, Once};
 use std::time::{SystemTime, UNIX_EPOCH};
 use tokio::sync::mpsc;
 use whatsapp_rust::pair_code::PairCodeOptions;
@@ -24,7 +26,7 @@ const MAX_TEXT_BYTES: usize = 16_384;
 static CORE: Mutex<Core> = Mutex::new(Core::new());
 static INSTALL_PANIC_HOOK: Once = Once::new();
 
-#[derive(Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct Message {
     id: String,
@@ -32,12 +34,13 @@ struct Message {
     sender: String,
     author: String,
     text: String,
+    #[serde(default)]
     quote: String,
     outgoing: bool,
     timestamp: i64,
 }
 
-#[derive(Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 struct RecentChat {
     id: String,
     title: String,
@@ -55,6 +58,8 @@ struct Snapshot {
     pairing_error: bool,
     sending: bool,
     send_failed: bool,
+    local_ready: bool,
+    history_write_failed: bool,
     messages: VecDeque<Message>,
     chats: VecDeque<RecentChat>,
 }
@@ -81,6 +86,8 @@ impl Core {
                 pairing_error: false,
                 sending: false,
                 send_failed: false,
+                local_ready: false,
+                history_write_failed: false,
                 messages: VecDeque::new(),
                 chats: VecDeque::new(),
             },
@@ -96,10 +103,6 @@ impl Snapshot {
         self.code.clear();
         self.expires_at = 0;
         self.pairing_error = false;
-    }
-
-    fn add_message(&mut self, message: Message) {
-        add_message(&mut self.messages, message);
     }
 }
 
@@ -166,22 +169,57 @@ struct CipherVersion {
     cipher_version: String,
 }
 
-fn encrypted_config(key: &[u8; 32]) -> SqliteDatabaseConfig {
+fn key_pragma(key: &[u8; 32]) -> Zeroizing<String> {
     let mut pragma = Zeroizing::new(String::from("PRAGMA key = \"x'"));
     for byte in key {
         write!(&mut *pragma, "{byte:02x}").expect("writing to String is infallible");
     }
     pragma.push_str("'\"");
-    SqliteDatabaseConfig::default().with_connection_init(move |connection| {
-        diesel::sql_query(pragma.as_str()).execute(connection)?;
-        let version: CipherVersion =
-            diesel::sql_query("PRAGMA cipher_version").get_result(connection)?;
-        if version.cipher_version.is_empty() {
-            return Err("SQLCipher is unavailable".into());
-        }
-        diesel::sql_query("SELECT count(*) FROM sqlite_master").execute(connection)?;
-        Ok(())
+    pragma
+}
+
+fn unlock_cipher(
+    connection: &mut SqliteConnection,
+    pragma: &str,
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    diesel::sql_query(pragma).execute(connection)?;
+    let version: CipherVersion =
+        diesel::sql_query("PRAGMA cipher_version").get_result(connection)?;
+    if version.cipher_version.is_empty() {
+        return Err("SQLCipher is unavailable".into());
+    }
+    diesel::sql_query("SELECT count(*) FROM sqlite_master").execute(connection)?;
+    Ok(())
+}
+
+fn encrypted_config(pragma: Zeroizing<String>) -> SqliteDatabaseConfig {
+    SqliteDatabaseConfig::default()
+        .with_connection_init(move |connection| unlock_cipher(connection, &pragma))
+}
+
+async fn record_history(
+    archive: ArchiveHandle,
+    change: impl FnOnce(&mut CachedHistory) + Send + 'static,
+) {
+    let _ = tokio::task::spawn_blocking(move || {
+        let mut archive = archive.lock().expect("recent archive");
+        let mut history = {
+            let core = CORE.lock().expect("session state");
+            if matches!(core.snapshot.status, "unlinked" | "stopping") {
+                return;
+            }
+            CachedHistory::from(&core.snapshot)
+        };
+        change(&mut history);
+        let failed = archive.store(&history).is_err();
+        update(|snapshot| {
+            if !matches!(snapshot.status, "unlinked" | "stopping") {
+                history.publish(snapshot);
+                snapshot.history_write_failed = failed;
+            }
+        });
     })
+    .await;
 }
 
 async fn run(
@@ -190,12 +228,40 @@ async fn run(
     phone: String,
     mut commands: mpsc::Receiver<Command>,
 ) -> Result<(), &'static str> {
-    let config = encrypted_config(&key);
+    let pragma = key_pragma(&key);
+    let config = encrypted_config(pragma.clone());
     drop(key);
     let path = Path::new(directory).join("session.db");
     let database = SqliteDatabase::open(path.to_str().ok_or("storage_error")?, config)
         .await
         .map_err(|_| "storage_error")?;
+    let saved_link = database
+        .list_devices()
+        .await
+        .map_err(|_| "storage_error")?
+        .iter()
+        .any(|device| device.id == 1 && device.linked);
+    let archive_path = path.to_str().ok_or("storage_error")?.to_owned();
+    let (archive, cached) = tokio::task::spawn_blocking(move || {
+        let mut archive = RecentArchive::open(&archive_path, &pragma).ok()?;
+        let cached = if saved_link {
+            archive.load().ok()?
+        } else {
+            archive.clear().ok()?;
+            CachedHistory::default()
+        };
+        Some((Arc::new(Mutex::new(archive)), cached))
+    })
+    .await
+    .map_err(|_| "storage_error")?
+    .ok_or("storage_error")?;
+    update(|snapshot| {
+        cached.publish(snapshot);
+        snapshot.local_ready = saved_link;
+    });
+    let lifecycle_archive = Arc::clone(&archive);
+    let sync_archive = Arc::clone(&archive);
+    let inbound_archive = Arc::clone(&archive);
     let mut builder = Bot::builder()
         .with_backend(database.store(1))
         .with_device_props(DevicePropsOverride::new().with_os("WhatsAqq (HarmonyOS)"))
@@ -210,84 +276,97 @@ async fn run(
                 EventKind::PairingCodeError,
                 EventKind::PairingQrCodesExhausted,
             ],
-            |event, client| async move {
-                update(|snapshot| {
-                    if snapshot.status == "stopping" && !matches!(&*event, Event::LoggedOut(_)) {
-                        return;
-                    }
-                    match &*event {
-                        Event::Connected(_) if client.is_logged_in() => {
-                            snapshot.set_status("online")
-                        }
-                        Event::Disconnected(_)
-                            if !client.is_logged_in() && snapshot.status != "unlinked" =>
+            move |event, client| {
+                let archive = Arc::clone(&lifecycle_archive);
+                async move {
+                    let logged_out = matches!(&*event, Event::LoggedOut(_));
+                    update(|snapshot| {
+                        if snapshot.status == "stopping" && !matches!(&*event, Event::LoggedOut(_))
                         {
-                            snapshot.set_status("reconnecting");
+                            return;
                         }
-                        Event::LoggedOut(_) => {
-                            snapshot.set_status("unlinked");
-                            snapshot.messages.clear();
-                            snapshot.chats.clear();
+                        match &*event {
+                            Event::Connected(_) if client.is_logged_in() => {
+                                snapshot.set_status("online");
+                                snapshot.local_ready = true;
+                            }
+                            Event::Disconnected(_)
+                                if !client.is_logged_in() && snapshot.status != "unlinked" =>
+                            {
+                                snapshot.set_status("reconnecting");
+                            }
+                            Event::LoggedOut(_) => {
+                                snapshot.set_status("unlinked");
+                                snapshot.local_ready = false;
+                                snapshot.messages.clear();
+                                snapshot.chats.clear();
+                            }
+                            Event::PairingQrCode(qr) if !client.is_logged_in() => {
+                                snapshot.status = "pairing";
+                                snapshot.local_ready = false;
+                                snapshot.qr.clone_from(&qr.code);
+                            }
+                            Event::PairingCode(code) if !client.is_logged_in() => {
+                                snapshot.status = "pairing";
+                                snapshot.code.clone_from(&code.code);
+                                snapshot.expires_at = now() + code.timeout.as_secs() as i64;
+                            }
+                            Event::PairingCodeRefresh(_) if !client.is_logged_in() => {
+                                snapshot.code.clear();
+                                snapshot.expires_at = 0;
+                            }
+                            Event::PairingCodeError(_) if !client.is_logged_in() => {
+                                snapshot.pairing_error = true
+                            }
+                            Event::PairingQrCodesExhausted(_) if !client.is_logged_in() => {
+                                snapshot.qr.clear()
+                            }
+                            _ => {}
                         }
-                        Event::PairingQrCode(qr) if !client.is_logged_in() => {
-                            snapshot.status = "pairing";
-                            snapshot.qr.clone_from(&qr.code);
-                        }
-                        Event::PairingCode(code) if !client.is_logged_in() => {
-                            snapshot.status = "pairing";
-                            snapshot.code.clone_from(&code.code);
-                            snapshot.expires_at = now() + code.timeout.as_secs() as i64;
-                        }
-                        Event::PairingCodeRefresh(_) if !client.is_logged_in() => {
-                            snapshot.code.clear();
-                            snapshot.expires_at = 0;
-                        }
-                        Event::PairingCodeError(_) if !client.is_logged_in() => {
-                            snapshot.pairing_error = true
-                        }
-                        Event::PairingQrCodesExhausted(_) if !client.is_logged_in() => {
-                            snapshot.qr.clear()
-                        }
-                        _ => {}
+                    });
+                    if logged_out {
+                        let _ = tokio::task::spawn_blocking(move || {
+                            let mut archive = archive.lock().expect("recent archive");
+                            if archive.clear().is_err() {
+                                update(|snapshot| snapshot.history_write_failed = true);
+                            }
+                        })
+                        .await;
                     }
-                });
+                }
             },
         )
-        .on_event_for(&[EventKind::HistorySync], |event, _| async move {
-            let Ok(Some(recent)) = tokio::task::spawn_blocking(move || match &*event {
-                Event::HistorySync(payload) => Some(history::RecentHistory::parse(payload)),
-                _ => None,
-            })
-            .await
-            else {
-                return;
-            };
-            update(|snapshot| {
-                if snapshot.status != "unlinked" && snapshot.status != "stopping" {
-                    recent.apply(snapshot);
-                }
-            });
+        .on_event_for(&[EventKind::HistorySync], move |event, _| {
+            let archive = Arc::clone(&sync_archive);
+            async move {
+                let Ok(Some(recent)) = tokio::task::spawn_blocking(move || match &*event {
+                    Event::HistorySync(payload) => Some(history::RecentHistory::parse(payload)),
+                    _ => None,
+                })
+                .await
+                else {
+                    return;
+                };
+                record_history(archive, move |history| recent.apply(history)).await;
+            }
         })
-        .on_message(|ctx| async move {
-            let source = &ctx.info.source;
-            if ctx.info.is_status_stanza || !supported_chat(&source.chat) {
-                return;
-            }
-            let Some(text) = ctx.message.text_content() else {
-                return;
-            };
-            if text.len() > MAX_TEXT_BYTES {
-                return;
-            }
-            let sender = ctx.info.push_name.to_string();
-            update(|snapshot| {
-                if snapshot.status == "unlinked" || snapshot.status == "stopping" {
+        .on_message(move |ctx| {
+            let archive = Arc::clone(&inbound_archive);
+            async move {
+                let source = &ctx.info.source;
+                if ctx.info.is_status_stanza || !supported_chat(&source.chat) {
                     return;
                 }
-                snapshot.add_message(Message {
+                let Some(text) = ctx.message.text_content() else {
+                    return;
+                };
+                if text.len() > MAX_TEXT_BYTES {
+                    return;
+                }
+                let message = Message {
                     id: ctx.info.id.to_string(),
                     chat: source.chat.to_string(),
-                    sender,
+                    sender: ctx.info.push_name.to_string(),
                     author: if source.chat.is_group() {
                         source.sender.to_string()
                     } else {
@@ -297,8 +376,12 @@ async fn run(
                     quote: quoted_text(&ctx.message),
                     outgoing: source.is_from_me,
                     timestamp: ctx.info.timestamp.timestamp(),
+                };
+                record_history(archive, move |history| {
+                    add_message(&mut history.messages, message)
                 })
-            });
+                .await;
+            }
         });
     if !phone.is_empty() {
         builder = builder.with_pair_code(PairCodeOptions {
@@ -330,11 +413,10 @@ async fn run(
                     continue;
                 };
                 let result = client.send_text(chat, text.clone()).await;
-                update(|snapshot| {
-                    snapshot.sending = false;
-                    snapshot.send_failed = result.is_err();
-                    if let Ok(sent) = result {
-                        snapshot.add_message(Message {
+                let failed = result.is_err();
+                if let Ok(sent) = result {
+                    record_history(Arc::clone(&archive), move |history| {
+                        add_message(&mut history.messages, Message {
                             id: sent.message_id.to_string(),
                             chat: address,
                             sender: String::new(),
@@ -344,7 +426,11 @@ async fn run(
                             outgoing: true,
                             timestamp: now(),
                         });
-                    }
+                    }).await;
+                }
+                update(|snapshot| {
+                    snapshot.sending = false;
+                    snapshot.send_failed = failed;
                 });
             }
         }
@@ -521,16 +607,19 @@ mod tests {
     fn snapshot_deduplicates_replayed_messages_by_author() {
         let mut state = Core::new().snapshot;
         for author in ["one", "one", "two"] {
-            state.add_message(Message {
-                id: "same-stanza".to_owned(),
-                chat: "fixture-chat".to_owned(),
-                sender: "same name".to_owned(),
-                author: author.to_owned(),
-                text: "fixture".to_owned(),
-                quote: String::new(),
-                outgoing: false,
-                timestamp: 1,
-            });
+            add_message(
+                &mut state.messages,
+                Message {
+                    id: "same-stanza".to_owned(),
+                    chat: "fixture-chat".to_owned(),
+                    sender: "same name".to_owned(),
+                    author: author.to_owned(),
+                    text: "fixture".to_owned(),
+                    quote: String::new(),
+                    outgoing: false,
+                    timestamp: 1,
+                },
+            );
         }
         assert_eq!(state.messages.len(), 2);
     }
@@ -540,14 +629,15 @@ mod tests {
         let scratch = tempfile::tempdir().unwrap();
         let path = scratch.path().join("session.db");
         let key = [42; 32];
-        let database = SqliteDatabase::open(path.to_str().unwrap(), encrypted_config(&key))
-            .await
-            .unwrap();
+        let database =
+            SqliteDatabase::open(path.to_str().unwrap(), encrypted_config(key_pragma(&key)))
+                .await
+                .unwrap();
         drop(database);
         let header = std::fs::read(&path).unwrap();
         assert!(header.len() >= 16);
         assert_ne!(&header[..16], b"SQLite format 3\0");
-        SqliteDatabase::open(path.to_str().unwrap(), encrypted_config(&key))
+        SqliteDatabase::open(path.to_str().unwrap(), encrypted_config(key_pragma(&key)))
             .await
             .unwrap();
     }

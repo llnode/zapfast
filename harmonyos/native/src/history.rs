@@ -1,8 +1,8 @@
 //! Consume the recent conversation snapshot sent by the primary device.
 
+use super::recent::CachedHistory;
 use super::{
-    MAX_TEXT_BYTES, Message, RecentChat, Snapshot, add_message, add_recent_chat, quoted_text,
-    supported_chat,
+    MAX_TEXT_BYTES, Message, RecentChat, add_message, add_recent_chat, quoted_text, supported_chat,
 };
 use std::collections::VecDeque;
 use whatsapp_rust::prelude::{Jid, MessageExt, wa};
@@ -105,12 +105,12 @@ impl RecentHistory {
         recent
     }
 
-    pub(super) fn apply(self, snapshot: &mut Snapshot) {
+    pub(super) fn apply(self, history: &mut CachedHistory) {
         for chat in self.chats {
-            add_recent_chat(&mut snapshot.chats, chat);
+            add_recent_chat(&mut history.chats, chat);
         }
         for message in self.messages {
-            snapshot.add_message(message);
+            add_message(&mut history.messages, message);
         }
     }
 }
@@ -157,7 +157,9 @@ mod tests {
         let mut recent = RecentHistory::default();
         recent.read_chat(conversation);
         let mut snapshot = super::super::Core::new().snapshot;
-        recent.apply(&mut snapshot);
+        let mut history = CachedHistory::default();
+        recent.apply(&mut history);
+        history.publish(&mut snapshot);
         assert_eq!(snapshot.chats[0].timestamp, 42);
         assert_eq!(snapshot.messages[0].text, "Fixture text");
         assert_eq!(snapshot.messages[0].chat, snapshot.chats[0].id);

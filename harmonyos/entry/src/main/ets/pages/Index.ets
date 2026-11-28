@@ -1,15 +1,34 @@
 import { common } from '@kit.AbilityKit';
+import { deviceInfo } from '@kit.BasicServicesKit';
+import { fileIo } from '@kit.CoreFileKit';
 import native from 'libwhatsaqq.so';
 import { loadSessionKey } from '../service/SessionKey';
 import { conversationTime, messageClock, messageDay } from '../service/MessageTime';
 
-const PAPER = '#F3F6F4';
+const PAPER = '#F1F4F1';
+const FLOATING_TABS_API = 26;
 const WHITE = '#FFFFFF';
 const INK = '#183C47';
 const MUTED = '#4C6570';
 const MINT = '#BCF1C7';
 const LINE = '#DCE5E2';
 const AVATAR_BG = '#D4E9E3';
+
+class PhoneTabMaterial implements AttributeModifier<TabsAttribute> {
+  applyNormalAttribute(tabs: TabsAttribute): void {
+    if (deviceInfo.sdkApiVersion >= FLOATING_TABS_API) {
+      // ArkUI enables its immersive material when the native floating style is active.
+      tabs.barOverlap(true).barFloatingStyle({
+        barSideMargin: 18,
+        barBottomMargin: 10,
+        maskHeight: 78,
+        maskColor: '#00F1F4F1'
+      });
+    } else {
+      tabs.barBackgroundColor(WHITE).divider({ strokeWidth: 1, color: LINE });
+    }
+  }
+}
 
 interface ChatMessage {
   id: string;
@@ -37,6 +56,8 @@ interface Snapshot {
   pairingError: boolean;
   sending: boolean;
   sendFailed: boolean;
+  localReady: boolean;
+  historyWriteFailed: boolean;
   messages: ChatMessage[];
   chats: RecentChat[];
 }
@@ -68,6 +89,11 @@ struct Index {
   @State private search: string = '';
   @State private tab: number = 0;
   @State private showLatest: boolean = false;
+  @State private localReady: boolean = false;
+  @State private historyWriteFailed: boolean = false;
+  @State private openingLocal: boolean = false;
+  private triedResume: boolean = false;
+  private readonly tabsMaterial: PhoneTabMaterial = new PhoneTabMaterial();
   private chatListMounted: boolean = false;
   private revision: number = 0;
   private expiresAt: number = 0;
@@ -85,7 +111,11 @@ struct Index {
     }
     if (this.timer < 0) {
       this.refresh();
-      this.timer = setInterval(() => this.refresh(), 500);
+      this.timer = setInterval(() => this.refresh(), 250);
+    }
+    if (!this.triedResume && this.status === 'idle') {
+      this.triedResume = true;
+      void this.resumeSavedSession();
     }
   }
 
@@ -127,6 +157,11 @@ struct Index {
     this.expiresAt = snapshot.expiresAt;
     this.code = this.expiresAt * 1000 > Date.now() ? snapshot.code : '';
     this.pairingError = snapshot.pairingError;
+    this.localReady = snapshot.localReady;
+    this.historyWriteFailed = snapshot.historyWriteFailed;
+    if (snapshot.localReady || (snapshot.status !== 'idle' && snapshot.status !== 'connecting')) {
+      this.openingLocal = false;
+    }
 
     if (this.sending && !snapshot.sending) {
       if (this.selected === this.lastSentChat) {
@@ -189,6 +224,22 @@ struct Index {
     this.messages = next;
     if (this.chatListMounted && !this.showLatest && next.length > 0 && previousLast !== next[next.length - 1].id) {
       this.scroller.scrollEdge(Edge.Bottom);
+    }
+  }
+
+  private async resumeSavedSession(): Promise<void> {
+    const context = this.getUIContext().getHostContext() as common.UIAbilityContext;
+    this.openingLocal = true;
+    try {
+      if (await fileIo.access(context.filesDir + '/session.db')) {
+        await this.connect();
+      }
+    } catch (_) {
+      this.feedback = '无法检查本地会话。';
+    } finally {
+      if (this.status !== 'connecting') {
+        this.openingLocal = false;
+      }
     }
   }
 
@@ -277,7 +328,7 @@ struct Index {
   }
 
   private rootVisible(): boolean {
-    return this.status === 'online' || (this.status === 'reconnecting' && this.chats.length > 0);
+    return this.localReady || this.status === 'online';
   }
 
   private matchingChats(groupsOnly: boolean): ChatRow[] {
@@ -311,23 +362,23 @@ struct Index {
 
   @Builder
   private header() {
-    Row({ space: 10 }) {
+    Row({ space: 11 }) {
       if (this.selected.length > 0) {
-        Button('‹', { type: ButtonType.Normal })
-          .width(42).height(44).fontSize(28)
-          .backgroundColor(INK).fontColor(MINT)
-          .accessibilityText('返回会话列表')
-          .onClick(() => this.closeChat());
-        this.avatar(this.title, 36);
+        Button({ type: ButtonType.Circle }) {
+          SymbolGlyph($r('sys.symbol.chevron_left')).fontSize(19).fontColor([INK]);
+        }.width(40).height(40).backgroundColor(PAPER)
+          .accessibilityText('返回会话列表').onClick(() => this.closeChat());
+        this.avatar(this.title, 37);
+        Column({ space: 3 }) {
+          Text(this.title).fontSize(17).fontWeight(FontWeight.Bold).fontColor(INK)
+            .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis });
+          Text(this.connectionLabel()).fontSize(12).fontColor(MUTED);
+        }.alignItems(HorizontalAlign.Start).layoutWeight(1);
+      } else {
+        Text('WhatsAqq').fontSize(23).fontWeight(FontWeight.Bold).fontColor(INK);
       }
-      Column({ space: 3 }) {
-        Text(this.selected.length > 0 ? this.title : 'WhatsAqq')
-          .fontSize(this.selected.length > 0 ? 18 : 21)
-          .fontWeight(FontWeight.Bold).fontColor(WHITE)
-          .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis });
-        Text(this.connectionLabel()).fontSize(12).fontColor(MINT);
-      }.alignItems(HorizontalAlign.Start).layoutWeight(1);
-    }.width('100%').padding({ left: 16, right: 16, top: 11, bottom: 11 }).backgroundColor(INK);
+    }.width('100%').padding({ left: 14, right: 16, top: 9, bottom: 9 })
+      .backgroundColor(WHITE).borderWidth({ bottom: 1 }).borderColor(LINE);
   }
 
   @Builder
@@ -361,6 +412,9 @@ struct Index {
             .onClick(() => { void this.connect(); });
           Text('非官方关联客户端。请使用测试账号验证。').fontSize(13).fontColor(MUTED);
         }
+        if (this.status === 'connecting') {
+          Text('正在连接 WhatsApp').fontSize(14).fontColor(MUTED);
+        }
         if (!this.canConnect() && this.status !== 'stopping') {
           Button('结束本次关联')
             .backgroundColor(PAPER).fontColor(INK)
@@ -381,8 +435,16 @@ struct Index {
   private conversationList(groupsOnly: boolean) {
     Column() {
       Column({ space: 12 }) {
-        Text(groupsOnly ? '群组' : '会话')
-          .fontSize(29).fontWeight(FontWeight.Bold).fontColor(INK);
+        Row({ space: 12 }) {
+          Text(groupsOnly ? '群组' : '会话')
+            .layoutWeight(1).fontSize(31).fontWeight(FontWeight.Bold).fontColor(INK);
+          if (this.status !== 'online') {
+            Text(this.connectionLabel()).fontSize(12).fontColor(MUTED);
+          }
+        }.width('100%').alignItems(VerticalAlign.Bottom);
+        if (this.historyWriteFailed) {
+          Text('最新会话暂未写入本机。').fontSize(13).fontColor('#855324');
+        }
         Row({ space: 9 }) {
           SymbolGlyph($r('sys.symbol.magnifyingglass')).fontSize(18).fontColor([MUTED]);
           TextInput({ placeholder: groupsOnly ? '搜索群组' : '搜索会话', text: this.search })
@@ -390,8 +452,8 @@ struct Index {
             .fontColor(INK).placeholderColor(MUTED).backgroundColor(Color.Transparent)
             .onChange((value: string) => this.search = value);
         }.width('100%').padding({ left: 13, right: 6 })
-          .backgroundColor(WHITE).borderRadius(14).border({ width: 1, color: LINE });
-      }.alignItems(HorizontalAlign.Start).width('100%').padding({ left: 17, right: 17, top: 18, bottom: 13 });
+          .backgroundColor(PAPER).borderRadius(13);
+      }.alignItems(HorizontalAlign.Start).width('100%').padding({ left: 18, right: 18, top: 14, bottom: 12 });
 
       if (this.matchingChats(groupsOnly).length === 0) {
         Column({ space: 8 }) {
@@ -421,11 +483,12 @@ struct Index {
                 .backgroundColor(WHITE).onClick(() => this.openChat(chat));
             }
           }, (chat: ChatRow): string => JSON.stringify([chat.id, chat.latestId, chat.title, chat.timestamp]));
-        }.layoutWeight(1).width('100%').padding({ left: 17, right: 17 })
+        }.layoutWeight(1).width('100%').padding({ left: 8, right: 8 })
+          .contentEndOffset(deviceInfo.sdkApiVersion >= FLOATING_TABS_API ? 80 : 0)
           .divider({ strokeWidth: 1, color: LINE, startMargin: 66, endMargin: 12 })
           .scrollBar(BarState.Off);
       }
-    }.width('100%').height('100%');
+    }.width('100%').height('100%').backgroundColor(WHITE);
   }
 
   @Builder
@@ -440,16 +503,22 @@ struct Index {
         }.alignItems(HorizontalAlign.Start).layoutWeight(1);
       }.width('100%').padding(14).backgroundColor(WHITE)
         .borderRadius(16).border({ width: 1, color: LINE });
-      Button('断开当前连接', { type: ButtonType.Normal })
-        .fontSize(15).fontColor(INK).backgroundColor(AVATAR_BG).borderRadius(12)
-        .padding({ left: 16, right: 16 })
-        .enabled(this.status === 'online' && !this.sending)
-        .onClick(() => {
-          if (native.stop()) {
-            this.tab = 0;
-            this.refresh();
-          }
-        });
+      if (this.canConnect()) {
+        Button('重新连接', { type: ButtonType.Normal })
+          .fontSize(15).fontColor(WHITE).backgroundColor(INK).borderRadius(12)
+          .padding({ left: 16, right: 16 }).enabled(!this.starting)
+          .onClick(() => { void this.connect(); });
+      } else {
+        Button('断开当前连接', { type: ButtonType.Normal })
+          .fontSize(15).fontColor(INK).backgroundColor(AVATAR_BG).borderRadius(12)
+          .padding({ left: 16, right: 16 })
+          .enabled(this.status === 'online' && !this.sending)
+          .onClick(() => {
+            if (native.stop()) {
+              this.refresh();
+            }
+          });
+      }
       Text('再次连接时会使用保存在本机的关联会话。')
         .fontSize(14).fontColor(MUTED);
     }.alignItems(HorizontalAlign.Start).width('100%').height('100%').padding(17);
@@ -461,7 +530,7 @@ struct Index {
       SymbolGlyph(icon).fontSize(21).fontColor([this.tab === index ? INK : MUTED]);
       Text(label).fontSize(12).fontWeight(this.tab === index ? FontWeight.Bold : FontWeight.Regular)
         .fontColor(this.tab === index ? INK : MUTED);
-      Row().width(18).height(2).borderRadius(1).backgroundColor(this.tab === index ? INK : WHITE);
+
     }.width('100%').height('100%').justifyContent(FlexAlign.Center);
   }
 
@@ -477,8 +546,8 @@ struct Index {
       TabContent() {
         this.profile();
       }.tabBar(this.tabLabel('我的', $r('sys.symbol.person'), 2));
-    }.layoutWeight(1).width('100%').barHeight(62).barBackgroundColor(WHITE)
-      .divider({ strokeWidth: 1, color: LINE }).onChange((index: number) => {
+    }.layoutWeight(1).width('100%').vertical(false).barHeight(59).attributeModifier(this.tabsMaterial)
+      .onChange((index: number) => {
         this.tab = index;
         this.search = '';
       });
@@ -562,12 +631,18 @@ struct Index {
 
   build() {
     Column() {
-      this.header();
       if (this.selected.length > 0) {
+        this.header();
         this.chat();
       } else if (this.rootVisible()) {
         this.homeTabs();
+      } else if (this.openingLocal) {
+        Column({ space: 12 }) {
+          LoadingProgress().width(28).height(28).color(INK);
+          Text('正在打开本地会话').fontSize(15).fontColor(MUTED);
+        }.layoutWeight(1).width('100%').justifyContent(FlexAlign.Center);
       } else {
+        this.header();
         this.pairing();
       }
     }.width('100%').height('100%').backgroundColor(PAPER);
