@@ -1,12 +1,15 @@
 import { common } from '@kit.AbilityKit';
 import native from 'libwhatsaqq.so';
 import { loadSessionKey } from '../service/SessionKey';
+import { conversationTime, messageClock, messageDay } from '../service/MessageTime';
 
 const PAPER = '#F3F6F4';
 const WHITE = '#FFFFFF';
 const INK = '#183C47';
 const MUTED = '#4C6570';
 const MINT = '#BCF1C7';
+const LINE = '#DCE5E2';
+const AVATAR_BG = '#D4E9E3';
 
 interface ChatMessage {
   id: string;
@@ -61,6 +64,10 @@ struct Index {
   @State private chats: ChatRow[] = [];
   @State private draft: string = '';
   @State private sending: boolean = false;
+  @State private search: string = '';
+  @State private tab: number = 0;
+  @State private showLatest: boolean = false;
+  private chatListMounted: boolean = false;
   private revision: number = 0;
   private expiresAt: number = 0;
   private timer: number = -1;
@@ -135,6 +142,7 @@ struct Index {
     }
     this.sending = snapshot.sending;
     if (this.status === 'unlinked') {
+      this.tab = 0;
       this.selected = '';
       this.draft = '';
       this.drafts.clear();
@@ -178,7 +186,7 @@ struct Index {
       .sort((first: ChatMessage, second: ChatMessage): number => first.timestamp - second.timestamp);
     const previousLast = this.messages[this.messages.length - 1]?.id;
     this.messages = next;
-    if (next.length > 0 && previousLast !== next[next.length - 1].id) {
+    if (this.chatListMounted && !this.showLatest && next.length > 0 && previousLast !== next[next.length - 1].id) {
       this.scroller.scrollEdge(Edge.Bottom);
     }
   }
@@ -212,6 +220,8 @@ struct Index {
   }
 
   private openChat(chat: ChatRow): void {
+    this.chatListMounted = false;
+    this.showLatest = false;
     this.selected = chat.id;
     this.title = chat.title;
     this.messages = [];
@@ -222,6 +232,8 @@ struct Index {
   }
 
   private closeChat(): void {
+    this.chatListMounted = false;
+    this.showLatest = false;
     this.drafts.set(this.selected, this.draft);
     this.selected = '';
     this.messages = [];
@@ -263,25 +275,58 @@ struct Index {
       this.status === 'connection_error' || this.status === 'stopped' || this.status === 'unlinked';
   }
 
+  private rootVisible(): boolean {
+    return this.status === 'online' || (this.status === 'reconnecting' && this.chats.length > 0);
+  }
+
+  private matchingChats(groupsOnly: boolean): ChatRow[] {
+    const term = this.search.trim().toLowerCase();
+    return this.chats.filter((chat: ChatRow): boolean =>
+      (!groupsOnly || chat.id.endsWith('@g.us')) &&
+      (term.length === 0 || chat.title.toLowerCase().includes(term) ||
+        chat.preview.toLowerCase().includes(term)));
+  }
+
+  private dayDivider(message: ChatMessage, index: number): string {
+    const day = messageDay(message.timestamp);
+    return index === 0 || day !== messageDay(this.messages[index - 1].timestamp) ? day : '';
+  }
+
+  private scrollToLatest(): void {
+    if (this.messages.length > 0) {
+      this.scroller.scrollEdge(Edge.Bottom);
+    }
+    this.showLatest = false;
+  }
+
+  @Builder
+  private avatar(label: string, size: number) {
+    Text(Array.from(label.trim()).slice(0, 2).join('').toUpperCase())
+      .fontSize(size * 0.32).fontWeight(FontWeight.Bold).fontColor(INK)
+      .textAlign(TextAlign.Center).width(size).height(size)
+      .borderRadius(size * 0.28).backgroundColor(AVATAR_BG)
+      .accessibilityLevel('no');
+  }
+
   @Builder
   private header() {
-    Row({ space: 12 }) {
+    Row({ space: 10 }) {
       if (this.selected.length > 0) {
-        Button('返回', { type: ButtonType.Normal })
-          .backgroundColor(INK)
-          .fontColor(MINT)
+        Button('‹', { type: ButtonType.Normal })
+          .width(42).height(44).fontSize(28)
+          .backgroundColor(INK).fontColor(MINT)
+          .accessibilityText('返回会话列表')
           .onClick(() => this.closeChat());
+        this.avatar(this.title, 36);
       }
-      Column({ space: 4 }) {
+      Column({ space: 3 }) {
         Text(this.selected.length > 0 ? this.title : 'WhatsAqq')
-          .fontSize(26)
-          .fontWeight(FontWeight.Bold)
-          .fontColor(WHITE)
-          .maxLines(1)
-          .textOverflow({ overflow: TextOverflow.Ellipsis });
-        Text(this.connectionLabel()).fontSize(13).fontColor(MINT);
+          .fontSize(this.selected.length > 0 ? 18 : 21)
+          .fontWeight(FontWeight.Bold).fontColor(WHITE)
+          .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis });
+        Text(this.connectionLabel()).fontSize(12).fontColor(MINT);
       }.alignItems(HorizontalAlign.Start).layoutWeight(1);
-    }.width('100%').padding({ left: 16, right: 16, top: 12, bottom: 12 }).backgroundColor(INK);
+    }.width('100%').padding({ left: 16, right: 16, top: 11, bottom: 11 }).backgroundColor(INK);
   }
 
   @Builder
@@ -332,61 +377,178 @@ struct Index {
   }
 
   @Builder
-  private conversationList() {
-    if (this.chats.length === 0) {
-      Column({ space: 8 }) {
-        Text('暂无会话').fontSize(22).fontWeight(FontWeight.Bold).fontColor(INK);
-        Text('近期会话和新消息将在同步后显示。').fontSize(15).fontColor(MUTED);
-      }.layoutWeight(1).width('100%').justifyContent(FlexAlign.Center);
-    } else {
-      List({ space: 2 }) {
-        ForEach(this.chats, (chat: ChatRow) => {
-          ListItem() {
-            Column({ space: 6 }) {
-              Text(chat.title).fontSize(17).fontWeight(FontWeight.Bold).fontColor(INK).maxLines(1);
-              Text(chat.preview).fontSize(14).fontColor(MUTED).maxLines(1)
-                .textOverflow({ overflow: TextOverflow.Ellipsis });
-            }.alignItems(HorizontalAlign.Start).width('100%').padding(16).backgroundColor(WHITE)
-              .borderRadius(12).onClick(() => this.openChat(chat));
+  private conversationList(groupsOnly: boolean) {
+    Column() {
+      Column({ space: 12 }) {
+        Text(groupsOnly ? '群组' : '会话')
+          .fontSize(29).fontWeight(FontWeight.Bold).fontColor(INK);
+        Row({ space: 9 }) {
+          SymbolGlyph($r('sys.symbol.magnifyingglass')).fontSize(18).fontColor([MUTED]);
+          TextInput({ placeholder: groupsOnly ? '搜索群组' : '搜索会话', text: this.search })
+            .type(InputType.Normal).layoutWeight(1).height(44).fontSize(15)
+            .fontColor(INK).placeholderColor(MUTED).backgroundColor(Color.Transparent)
+            .onChange((value: string) => this.search = value);
+        }.width('100%').padding({ left: 13, right: 6 })
+          .backgroundColor(WHITE).borderRadius(14).border({ width: 1, color: LINE });
+      }.alignItems(HorizontalAlign.Start).width('100%').padding({ left: 17, right: 17, top: 18, bottom: 13 });
+
+      if (this.matchingChats(groupsOnly).length === 0) {
+        Column({ space: 8 }) {
+          Text(this.search.trim().length > 0 ? '没有匹配的会话' : (groupsOnly ? '暂无群组' : '暂无会话'))
+            .fontSize(18).fontWeight(FontWeight.Bold).fontColor(INK);
+          if (!groupsOnly && this.search.trim().length === 0) {
+            Text('近期会话和新消息将在同步后显示。').fontSize(14).fontColor(MUTED);
           }
-        }, (chat: ChatRow): string => JSON.stringify([chat.id, chat.latestId, chat.title]));
-      }.layoutWeight(1).width('100%').padding(12);
-    }
+        }.layoutWeight(1).width('100%').justifyContent(FlexAlign.Center);
+      } else {
+        List() {
+          ForEach(this.matchingChats(groupsOnly), (chat: ChatRow) => {
+            ListItem() {
+              Row({ space: 12 }) {
+                this.avatar(chat.title, 44);
+                Column({ space: 5 }) {
+                  Row({ space: 8 }) {
+                    Text(chat.title).layoutWeight(1).fontSize(16).fontWeight(FontWeight.Bold)
+                      .fontColor(INK).maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis });
+                    Text(conversationTime(chat.timestamp)).fontSize(12).fontColor(MUTED);
+                  }.width('100%');
+                  Text(chat.preview).fontSize(14).fontColor(MUTED).maxLines(2)
+                    .textOverflow({ overflow: TextOverflow.Ellipsis });
+                }.alignItems(HorizontalAlign.Start).layoutWeight(1);
+              }.width('100%').constraintSize({ minHeight: 68 })
+                .padding({ top: 10, bottom: 10, left: 12, right: 12 })
+                .backgroundColor(WHITE).onClick(() => this.openChat(chat));
+            }
+          }, (chat: ChatRow): string => JSON.stringify([chat.id, chat.latestId, chat.title, chat.timestamp]));
+        }.layoutWeight(1).width('100%').padding({ left: 17, right: 17 })
+          .divider({ strokeWidth: 1, color: LINE, startMargin: 66, endMargin: 12 })
+          .scrollBar(BarState.Off);
+      }
+    }.width('100%').height('100%');
+  }
+
+  @Builder
+  private profile() {
+    Column({ space: 16 }) {
+      Text('我的').fontSize(29).fontWeight(FontWeight.Bold).fontColor(INK);
+      Row({ space: 12 }) {
+        this.avatar('WA', 48);
+        Column({ space: 4 }) {
+          Text('设备关联').fontSize(17).fontWeight(FontWeight.Bold).fontColor(INK);
+          Text(this.connectionLabel()).fontSize(14).fontColor(MUTED);
+        }.alignItems(HorizontalAlign.Start).layoutWeight(1);
+      }.width('100%').padding(14).backgroundColor(WHITE)
+        .borderRadius(16).border({ width: 1, color: LINE });
+      Button('断开当前连接', { type: ButtonType.Normal })
+        .fontSize(15).fontColor(INK).backgroundColor(AVATAR_BG).borderRadius(12)
+        .padding({ left: 16, right: 16 })
+        .enabled(this.status === 'online' && !this.sending)
+        .onClick(() => {
+          if (native.stop()) {
+            this.tab = 0;
+            this.refresh();
+          }
+        });
+      Text('再次连接时会使用保存在本机的关联会话。')
+        .fontSize(14).fontColor(MUTED);
+    }.alignItems(HorizontalAlign.Start).width('100%').height('100%').padding(17);
+  }
+
+  @Builder
+  private tabLabel(label: string, icon: Resource, index: number) {
+    Column({ space: 4 }) {
+      SymbolGlyph(icon).fontSize(21).fontColor([this.tab === index ? INK : MUTED]);
+      Text(label).fontSize(12).fontWeight(this.tab === index ? FontWeight.Bold : FontWeight.Regular)
+        .fontColor(this.tab === index ? INK : MUTED);
+      Row().width(18).height(2).borderRadius(1).backgroundColor(this.tab === index ? INK : WHITE);
+    }.width('100%').height('100%').justifyContent(FlexAlign.Center);
+  }
+
+  @Builder
+  private homeTabs() {
+    Tabs({ barPosition: BarPosition.End, index: this.tab }) {
+      TabContent() {
+        this.conversationList(false);
+      }.tabBar(this.tabLabel('会话', $r('sys.symbol.message'), 0));
+      TabContent() {
+        this.conversationList(true);
+      }.tabBar(this.tabLabel('群组', $r('sys.symbol.person_2'), 1));
+      TabContent() {
+        this.profile();
+      }.tabBar(this.tabLabel('我的', $r('sys.symbol.person'), 2));
+    }.layoutWeight(1).width('100%').barHeight(62).barBackgroundColor(WHITE)
+      .divider({ strokeWidth: 1, color: LINE }).onChange((index: number) => {
+        this.tab = index;
+        this.search = '';
+      });
   }
 
   @Builder
   private chat() {
-    List({ space: 8, scroller: this.scroller }) {
-      ForEach(this.messages, (message: ChatMessage) => {
-        ListItem() {
-          Row() {
-            Column({ space: 4 }) {
-              if (!message.outgoing && message.chat.endsWith('@g.us') && message.sender.length > 0) {
-                Text(message.sender).fontSize(12).fontColor(MUTED);
+    Stack({ alignContent: Alignment.BottomEnd }) {
+      List({ space: 6, scroller: this.scroller, initialIndex: Math.max(0, this.messages.length - 1) }) {
+        ForEach(this.messages, (message: ChatMessage, index: number) => {
+          ListItem() {
+            Column({ space: 10 }) {
+              if (this.dayDivider(message, index).length > 0) {
+                Text(this.dayDivider(message, index))
+                  .fontSize(12).fontWeight(FontWeight.Medium).fontColor(MUTED)
+                  .padding({ left: 10, right: 10, top: 4, bottom: 4 })
+                  .backgroundColor(AVATAR_BG).borderRadius(7).margin({ top: 9, bottom: 3 });
               }
-              Text(message.text).fontSize(16).fontColor(INK).copyOption(CopyOptions.LocalDevice);
-            }.alignItems(HorizontalAlign.Start).constraintSize({ maxWidth: '82%' })
-              .padding({ top: 9, left: 12, right: 12, bottom: 9 })
-              .backgroundColor(message.outgoing ? MINT : WHITE).borderRadius(14);
-          }.width('100%').justifyContent(message.outgoing ? FlexAlign.End : FlexAlign.Start);
-        }
-      }, (message: ChatMessage): string => JSON.stringify([message.id, message.outgoing, message.author]));
-    }.layoutWeight(1).width('100%').padding(12);
+              Row() {
+                Column({ space: 4 }) {
+                  if (!message.outgoing && message.chat.endsWith('@g.us') && message.sender.length > 0) {
+                    Text(message.sender).fontSize(12).fontWeight(FontWeight.Bold).fontColor(INK);
+                  }
+                  Text(message.text).fontSize(16).fontColor(INK).copyOption(CopyOptions.LocalDevice);
+                  if (message.timestamp > 0) {
+                    Text(messageClock(message.timestamp)).fontSize(11).fontColor(MUTED)
+                      .alignSelf(ItemAlign.End);
+                  }
+                }.alignItems(HorizontalAlign.Start).constraintSize({ maxWidth: '83%' })
+                  .padding({ top: 8, left: 12, right: 12, bottom: 7 })
+                  .backgroundColor(message.outgoing ? MINT : WHITE)
+                  .borderRadius(message.outgoing
+                    ? { topLeft: 15, topRight: 15, bottomLeft: 15, bottomRight: 4 }
+                    : { topLeft: 15, topRight: 15, bottomLeft: 4, bottomRight: 15 });
+              }.width('100%').justifyContent(message.outgoing ? FlexAlign.End : FlexAlign.Start);
+            }.width('100%');
+          }
+        }, (message: ChatMessage, index: number): string =>
+          JSON.stringify([message.id, message.outgoing, message.author, this.dayDivider(message, index)]));
+      }.width('100%').height('100%').padding({ left: 13, right: 13, top: 8, bottom: 12 })
+        .scrollBar(BarState.Off)
+        .onAppear(() => {
+          this.chatListMounted = true;
+          this.scrollToLatest();
+        })
+        .onDisAppear(() => { this.chatListMounted = false; })
+        .onScrollIndex((_start: number, end: number) => {
+          this.showLatest = end >= 0 && end < this.messages.length - 1;
+        });
+      if (this.showLatest) {
+        Button({ type: ButtonType.Circle }) {
+          SymbolGlyph($r('sys.symbol.arrow_down')).fontSize(19).fontColor([INK]);
+        }.width(42).height(42).backgroundColor(WHITE).border({ width: 1, color: LINE })
+          .margin({ right: 15, bottom: 12 }).accessibilityText('回到最新消息')
+          .onClick(() => this.scrollToLatest());
+      }
+    }.layoutWeight(1).width('100%');
     if (this.feedback.length > 0) {
       Text(this.feedback).fontSize(13).fontColor('#855324').padding(6);
     }
     Row({ space: 8 }) {
       TextArea({ placeholder: '输入消息', text: this.draft })
-        .layoutWeight(1)
-        .constraintSize({ minHeight: 46, maxHeight: 128 })
-        .maxLength(4000)
-        .backgroundColor(PAPER)
+        .layoutWeight(1).constraintSize({ minHeight: 44, maxHeight: 128 })
+        .borderRadius(15).maxLength(4000).fontSize(16).fontColor(INK)
+        .placeholderColor(MUTED).backgroundColor(PAPER)
         .onChange((value: string) => this.draft = value);
-      Button(this.sending ? '发送中' : '发送')
-        .backgroundColor(INK).fontColor(WHITE)
+      Button(this.sending ? '发送中' : '发送', { type: ButtonType.Normal })
+        .height(44).borderRadius(14).backgroundColor(INK).fontColor(WHITE)
         .enabled(this.status === 'online' && !this.sending && this.draft.trim().length > 0)
         .onClick(() => this.send());
-    }.width('100%').padding(10).backgroundColor(WHITE);
+    }.width('100%').padding({ left: 12, right: 12, top: 8, bottom: 8 }).backgroundColor(WHITE);
   }
 
   build() {
@@ -394,8 +556,8 @@ struct Index {
       this.header();
       if (this.selected.length > 0) {
         this.chat();
-      } else if (this.status === 'online' || (this.status === 'reconnecting' && this.chats.length > 0)) {
-        this.conversationList();
+      } else if (this.rootVisible()) {
+        this.homeTabs();
       } else {
         this.pairing();
       }
