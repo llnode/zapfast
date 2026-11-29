@@ -13,6 +13,7 @@ import { DARK_WALLPAPERS, LIGHT_WALLPAPERS } from '../service/Appearance';
 import { APP_LANGUAGES, AppLanguage, AppStrings, readAppStrings, resolveAppLocale } from '../service/Localization';
 import { ImageGlassSample, sampleImageGlass } from '../service/ImageGlass';
 import { loadSessionKey } from '../service/SessionKey';
+import { MessageLinkPart, messageLinkParts, youtubePlayback, youtubePreviews } from '../service/MessageLinks';
 import { messageClock, messageDay, displayMessageDate } from '../service/MessageTime';
 import { prepareVideo } from '../service/VideoPreparation';
 
@@ -637,9 +638,15 @@ struct Index {
       }
       if (!snapshot.sendFailed && this.lastSentPhoto.length > 0 && this.lastSentPhoto === this.photoPath) {
         this.clearPhoto();
-        if (this.lastSentChat === this.selected) {
-          this.showLatest = false;
-        }
+      }
+      if (!snapshot.sendFailed && this.lastSentChat.length > 0 && this.lastSentChat === this.selected) {
+        const chat = this.lastSentChat;
+        this.showLatest = false;
+        setTimeout(() => {
+          if (this.selected === chat && this.chatListMounted) {
+            this.scrollToLatest();
+          }
+        }, 75);
       }
       if (!snapshot.sendFailed && this.lastSentReply.length > 0 &&
         this.replyDrafts.get(this.lastSentChat)?.id === this.lastSentReply) {
@@ -1030,10 +1037,18 @@ struct Index {
   }
 
   private startReply(message: ChatMessage): void {
+    if (this.selected !== message.chat) {
+      return;
+    }
     this.finishInlineEdit();
     this.replyTo = message;
     this.replyDrafts.set(message.chat, message);
     this.composerTray = '';
+    setTimeout(() => {
+      if (!this.panel && this.selected === message.chat && this.replyTo?.id === message.id) {
+        this.getUIContext().getFocusController().requestFocus('chat-composer-input');
+      }
+    }, 80);
   }
 
   private cancelReply(): void {
@@ -1691,7 +1706,8 @@ struct Index {
   }
 
   private compactMessage(message: ChatMessage): boolean {
-    if (message.text.includes('\n') || this.conversationWidth <= 0 || message.timestamp <= 0) {
+    if (message.text.includes('\n') || this.conversationWidth <= 0 || message.timestamp <= 0 ||
+      youtubePreviews(message.text).length > 0) {
       return false;
     }
     const context = this.getUIContext();
@@ -1718,9 +1734,60 @@ struct Index {
     }.alignItems(VerticalAlign.Center);
   }
 
+  private async openMessageLink(target: string): Promise<void> {
+    const context = this.getUIContext().getHostContext() as common.UIAbilityContext;
+    try {
+      if (target.startsWith('https://')) {
+        try {
+          await context.openLink(target, { appLinkingOnly: false });
+          return;
+        } catch (_) {
+          // A device without an App Linking handler can still hand the URL to its browser.
+        }
+      } else if (!target.startsWith('http://')) {
+        return;
+      }
+      await context.startAbility({ action: 'ohos.want.action.viewData', uri: target, entities: ['entity.system.browsable'] });
+    } catch (_) {
+      this.getUIContext().getPromptAction().showToast({ message: this.tr('无法打开链接。') });
+    }
+  }
+
+  @Builder
+  private linkedMessageText(text: string, color: ResourceColor) {
+    Text() {
+      ForEach(messageLinkParts(text), (part: MessageLinkPart) => {
+        if (part.target) {
+          Span(part.text).fontColor(READ_TICK).decoration({ type: TextDecorationType.Underline })
+            .onClick(() => { void this.openMessageLink(part.target); });
+        } else {
+          Span(part.text);
+        }
+      }, (_part: MessageLinkPart, index: number): string => index.toString());
+    }.fontSize(16).fontColor(color);
+  }
+
+  @Builder
+  private messageYoutubePreviews(text: string) {
+    ForEach(youtubePreviews(text), (part: MessageLinkPart) => {
+      Button({ type: ButtonType.Normal, stateEffect: false }) {
+        Stack() {
+          Text('YouTube').fontSize(16).fontColor(Color.White);
+          Image('https://i.ytimg.com/vi/' + part.videoId + '/hqdefault.jpg')
+            .width('100%').height('100%').objectFit(ImageFit.Cover).alt('YouTube');
+          Circle({ width: 42, height: 42 }).fill('#CC151A1E');
+          SymbolGlyph($r('sys.symbol.play_fill')).fontSize(21).fontColor([Color.White]);
+        }.width('100%').height('100%').hitTestBehavior(HitTestMode.None);
+      }.width(224).constraintSize({ maxWidth: '100%' }).aspectRatio(16 / 9)
+        .padding(0).clip(true).borderRadius(10).backgroundColor('#253137')
+        .accessibilityText(this.tr('在 YouTube 播放'))
+        .onClick(() => { void this.openMessageLink(youtubePlayback(part)); });
+    }, (part: MessageLinkPart): string => part.videoId);
+  }
+
   @Builder
   private bubbleText(message: ChatMessage) {
-    Text(this.localizeMediaPreview(message.text)).fontSize(16).fontColor(this.appearanceTheme === 'messages'
+    this.linkedMessageText(this.localizeMediaPreview(message.text), this.appearanceTheme === 'messages'
       ? message.outgoing ? $r('app.color.zap_messages_ink') : $r('app.color.zap_messages_text')
       : BUBBLE_TEXT);
   }
@@ -2728,7 +2795,10 @@ struct Index {
   private reactionBar(message: ChatMessage) {
     Row({ space: 2 }) {
       ForEach(QUICK_REACTIONS, (emoji: string) => {
-        Button(emoji).width(31).height(39).fontSize(21).padding(0).backgroundColor(Color.Transparent)
+        Button({ type: ButtonType.Circle }) {
+          Text(emoji).width('100%').fontSize(21).textAlign(TextAlign.Center);
+        }.width(31).height(39).padding(0).backgroundColor(Color.Transparent)
+          .accessibilityText(emoji)
           .onClick(() => this.requestMessageAction('message-react', message, message.reaction === emoji ? '' : emoji));
       }, (emoji: string): string => emoji);
       Button('+', { type: ButtonType.Circle }).width(32).height(32).fontSize(20).padding(0)
@@ -3095,19 +3165,13 @@ struct Index {
         Image(fileUri.getUriFromPath(message.imagePath)).width(174).height(122)
           .objectFit(ImageFit.Contain)
           .borderRadius(9).accessibilityText(this.tr('聊天图片，点击查看'))
-          .onClick(() => this.openImage(message))
-          .bindContextMenu(this.bubbleMenu(message), ResponseType.LongPress, {
-            systemMaterial: this.menuMaterial, preview: MenuPreviewMode.IMAGE
-          });
+          .onClick(() => this.openImage(message));
       } else {
         Row({ space: 7 }) {
           SymbolGlyph($r('sys.symbol.picture_on_square')).fontSize(20).fontColor([BUBBLE_META]);
           Text(message.hasImage ? this.tr('加载图片') : this.tr('从 iPhone 取回图片')).fontSize(14).fontColor(BUBBLE_TEXT);
         }.width('100%').height(68).justifyContent(FlexAlign.Center)
           .onClick(() => this.requestImage(message, true))
-          .bindContextMenu(this.bubbleMenu(message), ResponseType.LongPress, {
-            systemMaterial: this.menuMaterial
-          })
           .onVisibleAreaChange([0, 0.5], (visible: boolean, ratio: number) => {
             if (visible && ratio >= 0.5 && message.hasImage) {
               this.requestImage(message, false);
@@ -3115,7 +3179,8 @@ struct Index {
           });
       }
       if (message.text !== '[图片]') {
-        Text(message.text.replace(/^\[图片\] ?/, '')).fontSize(16).fontColor(BUBBLE_TEXT);
+        this.linkedMessageText(message.text.replace(/^\[图片\] ?/, ''), BUBBLE_TEXT);
+        this.messageYoutubePreviews(message.text);
       }
       Row() { this.bubbleMetadata(message); }.alignSelf(ItemAlign.End);
     }.width(174).constraintSize({ maxWidth: '100%' })
@@ -3236,10 +3301,8 @@ struct Index {
           Image(fileUri.getUriFromPath(message.videoPoster))
             .width('100%').height('100%').objectFit(ImageFit.Cover);
         }
-        Button({ type: ButtonType.Circle }) {
-          SymbolGlyph($r('sys.symbol.play_fill')).fontSize(19).fontColor([Color.White]);
-        }.width(38).height(38).backgroundColor('#78000000').borderRadius(19)
-          .accessibilityText(this.tr('播放视频')).onClick(() => this.openVideo(message));
+        Circle({ width: 38, height: 38 }).fill('#78000000');
+        SymbolGlyph($r('sys.symbol.play_fill')).fontSize(19).fontColor([Color.White]);
         if (message.videoSeconds > 0) {
           Text(this.durationLabel(message.videoSeconds)).fontSize(11).fontColor(Color.White)
             .padding({ left: 5, right: 5, top: 2, bottom: 2 }).backgroundColor('#79000000').borderRadius(5)
@@ -3247,16 +3310,14 @@ struct Index {
         }
       }.width(174).height(122).borderRadius(9).clip(true).backgroundColor('#5037494F')
         .accessibilityText(this.tr('播放视频')).onClick(() => this.openVideo(message))
-        .bindContextMenu(this.bubbleMenu(message), ResponseType.LongPress, {
-          systemMaterial: this.menuMaterial, preview: MenuPreviewMode.IMAGE
-        })
         .onVisibleAreaChange([0, 0.5], (visible: boolean, ratio: number) => {
           if (visible && ratio >= 0.5 && message.hasVideo && !message.videoPoster) {
             this.requestVideo(message, true);
           }
         });
       if (message.text !== '[视频]') {
-        Text(message.text.replace(/^\[视频\] ?/, '')).fontSize(16).fontColor(BUBBLE_TEXT);
+        this.linkedMessageText(message.text.replace(/^\[视频\] ?/, ''), BUBBLE_TEXT);
+        this.messageYoutubePreviews(message.text);
       }
       Row() { this.bubbleMetadata(message); }.alignSelf(ItemAlign.End);
     }.width(174).constraintSize({ maxWidth: '100%' })
@@ -3642,6 +3703,7 @@ struct Index {
         }.alignItems(VerticalAlign.Bottom);
       } else {
         this.bubbleText(row.message);
+        this.messageYoutubePreviews(row.message.text);
         Row() { this.bubbleMetadata(row.message); }.alignSelf(ItemAlign.End);
       }
     }.alignItems(HorizontalAlign.Start)
@@ -3694,21 +3756,22 @@ struct Index {
                     }
                   }
                   Column() {
-                    if (this.isImage(row.message) || this.isVideo(row.message)) {
-                      this.messageBubble(row);
-                    } else {
-                      Column() { this.messageBubble(row); }
-                        .alignItems(HorizontalAlign.Start)
-                        .bindContextMenu(this.bubbleMenu(row.message), ResponseType.LongPress, {
-                          systemMaterial: this.menuMaterial, preview: MenuPreviewMode.IMAGE
-                        });
-                    }
+                    Column() { this.messageBubble(row); }
+                      .alignItems(HorizontalAlign.Start)
+                      .bindContextMenu(this.bubbleMenu(row.message), ResponseType.LongPress, {
+                        systemMaterial: this.menuMaterial, preview: MenuPreviewMode.IMAGE
+                      });
                     if (row.message.reaction.length > 0) {
                       this.reactionBadge(row.message.reaction);
                     }
                   }.alignItems(HorizontalAlign.Start).clip(false).constraintSize({
                     maxWidth: !row.message.outgoing && row.message.chat.endsWith('@g.us') ? '76%' : '83%'
-                  });
+                  }).parallelGesture(PanGesture({ fingers: 1, direction: PanDirection.Left, distance: 14 })
+                    .onActionEnd((event: GestureEvent) => {
+                      if (event.offsetX <= -36 && -event.offsetX > Math.abs(event.offsetY) * 1.5) {
+                        this.startReply(row.message);
+                      }
+                    }));
                 }.width('100%').alignItems(VerticalAlign.Bottom)
                   .justifyContent(row.message.outgoing ? FlexAlign.End : FlexAlign.Start);
               }.width('100%');
