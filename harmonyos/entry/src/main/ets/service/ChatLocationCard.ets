@@ -41,13 +41,19 @@ export struct ChatLocationCard {
     try {
       const context = this.getUIContext().getHostContext() as common.UIAbilityContext;
       const point: mapCommon.LatLng = { latitude: this.location.latitude, longitude: this.location.longitude };
-      const corrected = await map.rectifyCoordinate(context, [{
-        location: point, coordinateType: mapCommon.CoordinateType.WGS84
-      }]);
+      let center = point;
+      try {
+        const corrected = await map.rectifyCoordinate(context, [{
+          location: point, coordinateType: mapCommon.CoordinateType.WGS84
+        }]);
+        center = corrected[0]?.location ?? point;
+      } catch (_) {
+        // Coordinate correction may be unavailable when Map Kit cannot determine the routing region.
+        center = map.convertCoordinateSync(mapCommon.CoordinateType.WGS84, mapCommon.CoordinateType.GCJ02, point);
+      }
       if (!this.active) {
         return;
       }
-      const center = corrected[0]?.location ?? point;
       const preview = await staticMap.getMapImage(context, {
         location: center, zoom: 16, imageWidth: 450, imageHeight: 252, scale: 2,
         markers: [{ location: center }]
