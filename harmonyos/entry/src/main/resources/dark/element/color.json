@@ -1,0 +1,96 @@
+{
+  "color": [
+    {
+      "name": "zap_chat_canvas",
+      "value": "#0B141A"
+    },
+    {
+      "name": "zap_bubble_in",
+      "value": "#202C33"
+    },
+    {
+      "name": "zap_bubble_out",
+      "value": "#005C4B"
+    },
+    {
+      "name": "zap_bubble_text",
+      "value": "#E9EDEF"
+    },
+    {
+      "name": "zap_bubble_meta",
+      "value": "#97A5AE"
+    },
+    {
+      "name": "zap_read",
+      "value": "#53BDEB"
+    },
+    {
+      "name": "zap_composer",
+      "value": "#202C33"
+    },
+    {
+      "name": "zap_quote",
+      "value": "#380B141A"
+    },
+    {
+      "name": "zap_quote_accent",
+      "value": "#BD91EA"
+    },
+    {
+      "name": "zap_chat_panel",
+      "value": "#111B21"
+    },
+    {
+      "name": "zap_bubble_body_border",
+      "value": "#2C3A41"
+    },
+    {
+      "name": "app_paper",
+      "value": "#111B21"
+    },
+    {
+      "name": "app_surface",
+      "value": "#202C33"
+    },
+    {
+      "name": "app_ink",
+      "value": "#E9EDEF"
+    },
+    {
+      "name": "app_muted",
+      "value": "#97A5AE"
+    },
+    {
+      "name": "app_selected",
+      "value": "#16483E"
+    },
+    {
+      "name": "app_line",
+      "value": "#223141"
+    },
+    {
+      "name": "app_avatar",
+      "value": "#31434B"
+    },
+    {
+      "name": "zap_messages_canvas",
+      "value": "#1E1E1E"
+    },
+    {
+      "name": "zap_messages_in",
+      "value": "#3B3B3D"
+    },
+    {
+      "name": "zap_messages_out",
+      "value": "#409CFF"
+    },
+    {
+      "name": "zap_messages_text",
+      "value": "#F5F5F7"
+    },
+    {
+      "name": "zap_messages_ink",
+      "value": "#051828"
+    }
+  ]
+}

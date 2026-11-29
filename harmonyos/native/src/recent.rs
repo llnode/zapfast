@@ -26,6 +26,8 @@ pub(super) struct CachedHistory {
     #[serde(skip)]
     pub groups: Vec<GroupInfo>,
     #[serde(skip)]
+    pub calls: Vec<Call>,
+    #[serde(skip)]
     pub unread: Vec<(String, i64, i64)>,
     #[serde(skip)]
     pub count_new_incoming: bool,
@@ -194,6 +196,9 @@ impl RecentArchive {
             .bind::<Binary, _>(payload.as_slice())
             .bind::<BigInt, _>(i64::from(group.current))
             .execute(connection)?;
+        }
+        for call in history.calls {
+            Self::write_call(connection, &call)?;
         }
         for receipt in history.group_delivery {
             diesel::sql_query(
@@ -397,6 +402,10 @@ impl RecentArchive {
     }
 
     pub(super) fn file_call(&mut self, call: &Call) -> Result<(), ArchiveError> {
+        Self::write_call(&mut self.connection, call)
+    }
+
+    fn write_call(connection: &mut SqliteConnection, call: &Call) -> Result<(), ArchiveError> {
         let payload = Zeroizing::new(serde_json::to_vec(call)?);
         diesel::sql_query(
             "INSERT INTO whatsaqq_calls VALUES (?, ?, ?) ON CONFLICT(id) DO UPDATE SET
@@ -405,7 +414,7 @@ impl RecentArchive {
         .bind::<Text, _>(&call.id)
         .bind::<BigInt, _>(call.timestamp)
         .bind::<Binary, _>(payload.as_slice())
-        .execute(&mut self.connection)?;
+        .execute(connection)?;
         Ok(())
     }
 
@@ -413,10 +422,51 @@ impl RecentArchive {
         let rows: Vec<CacheRow> =
             diesel::sql_query("SELECT payload FROM whatsaqq_calls ORDER BY timestamp DESC, id")
                 .load(&mut self.connection)?;
-        Ok(rows
+        let calls: Vec<Call> = rows
             .into_iter()
             .map(|row| serde_json::from_slice(&Zeroizing::new(row.payload)))
-            .collect::<Result<_, _>>()?)
+            .collect::<Result<_, _>>()?;
+        let records: std::collections::BTreeSet<_> = calls
+            .iter()
+            .filter(|call| !call.id.starts_with("chat:"))
+            .map(|call| (call.chat.clone(), call.timestamp, call.video))
+            .collect();
+        Ok(calls
+            .into_iter()
+            .filter(|call| {
+                !call.id.starts_with("chat:")
+                    || !records.contains(&(call.chat.clone(), call.timestamp, call.video))
+            })
+            .collect())
+    }
+
+    pub(super) fn first_message(&mut self, chat: &str) -> Result<Option<Message>, ArchiveError> {
+        let row: Option<CacheRow> = diesel::sql_query(
+            "SELECT payload FROM whatsaqq_messages WHERE chat = ?
+             ORDER BY timestamp, id, outgoing, author LIMIT 1",
+        )
+        .bind::<Text, _>(chat)
+        .get_result(&mut self.connection)
+        .optional()?;
+        row.map(|row| serde_json::from_slice(&Zeroizing::new(row.payload)))
+            .transpose()
+            .map_err(Into::into)
+    }
+
+    pub(super) fn message_for_reply(
+        &mut self,
+        chat: &str,
+        id: &str,
+        author: &str,
+        outgoing: bool,
+    ) -> Result<Option<Message>, ArchiveError> {
+        let row: Option<CacheRow> = diesel::sql_query(
+            "SELECT payload FROM whatsaqq_messages WHERE chat = ? AND id = ? AND outgoing = ? AND author = ?",
+        ).bind::<Text,_>(chat).bind::<Text,_>(id).bind::<BigInt,_>(i64::from(outgoing))
+         .bind::<Text,_>(if outgoing { "" } else { author }).get_result(&mut self.connection).optional()?;
+        row.map(|row| serde_json::from_slice(&Zeroizing::new(row.payload)))
+            .transpose()
+            .map_err(Into::into)
     }
 
     fn shell_value<T: serde::de::DeserializeOwned + Default>(
@@ -647,6 +697,7 @@ mod tests {
                     saved: true,
                 }],
                 groups: Vec::new(),
+                calls: Vec::new(),
                 unread: Vec::new(),
                 count_new_incoming: false,
                 group_delivery: vec![

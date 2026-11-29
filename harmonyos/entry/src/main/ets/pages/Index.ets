@@ -1,22 +1,35 @@
-import { common } from '@kit.AbilityKit';
+import { common, ConfigurationConstant } from '@kit.AbilityKit';
+import { preferences } from '@kit.ArkData';
 import { deviceInfo } from '@kit.BasicServicesKit';
-import { fileIo, fileUri } from '@kit.CoreFileKit';
+import { fileIo, fileUri, picker } from '@kit.CoreFileKit';
 import { camera, cameraPicker } from '@kit.CameraKit';
 import { image } from '@kit.ImageKit';
+import { photoAccessHelper } from '@kit.MediaLibraryKit';
 import native from 'libwhatsaqq.so';
+import { DARK_WALLPAPERS, LIGHT_WALLPAPERS } from '../service/Appearance';
 import { loadSessionKey } from '../service/SessionKey';
 import { conversationTime, messageClock, messageDay } from '../service/MessageTime';
 
-const PAPER = '#F1F4F1';
+const PAPER = $r('app.color.app_paper');
 const FLOATING_TABS_API = 26;
 const HISTORY_LOOKAHEAD = 12;
-const WHITE = '#FFFFFF';
-const INK = '#183C47';
-const MUTED = '#4C6570';
-const MINT = '#BCF1C7';
-const LINE = '#DCE5E2';
-const AVATAR_BG = '#D4E9E3';
-const READ_TICK = '#176DC2';
+const CHAT_SEARCH_DRAG = 14;
+const HOME_INSET = 17;
+const HOME_TOP = 10;
+const WHITE = $r('app.color.app_surface');
+const INK = $r('app.color.app_ink');
+const MUTED = $r('app.color.app_muted');
+const MINT = $r('app.color.app_selected');
+const LINE = $r('app.color.app_line');
+const AVATAR_BG = $r('app.color.app_avatar');
+// ZapFast's light conversation palette (src/theme.rs).
+const CHAT_CANVAS = $r('app.color.zap_chat_canvas');
+const BUBBLE_IN = $r('app.color.zap_bubble_in');
+const BUBBLE_OUT = $r('app.color.zap_bubble_out');
+const BUBBLE_TEXT = $r('app.color.zap_bubble_text');
+const BUBBLE_META = $r('app.color.zap_bubble_meta');
+const READ_TICK = $r('app.color.zap_read');
+const BUBBLE_RADIUS = 10;
 
 class PhoneTabMaterial implements AttributeModifier<TabsAttribute> {
   applyNormalAttribute(tabs: TabsAttribute): void {
@@ -51,6 +64,7 @@ interface ChatMessage {
 interface MessageRow {
   message: ChatMessage;
   day: string;
+  tailed: boolean;
 }
 
 class ChatMessages implements IDataSource {
@@ -64,9 +78,12 @@ class ChatMessages implements IDataSource {
   getData(index: number): MessageRow {
     const message = this.items[index];
     const day = messageDay(message.timestamp);
+    const previous = this.items[index - 1];
+    const newDay = index === 0 || day !== messageDay(previous.timestamp);
     return {
       message: message,
-      day: index === 0 || day !== messageDay(this.items[index - 1].timestamp) ? day : ''
+      day: newDay ? day : '',
+      tailed: newDay || previous.outgoing !== message.outgoing || previous.author !== message.author
     };
   }
 
@@ -178,6 +195,7 @@ interface StatusEntry {
 
 interface ShellSnapshot {
   calls: CallEntry[];
+  callsState: string;
   favorites: string[];
   lists: ChatList[];
   statuses: StatusEntry[];
@@ -240,15 +258,22 @@ struct Index {
   @State private selected: string = '';
   @State private title: string = '';
   @State private messageCount: number = 0;
+  @State private conversationWidth: number = 0;
   @State private chats: ChatRow[] = [];
   @State private draft: string = '';
   @State private sending: boolean = false;
   @State private search: string = '';
+  @State private chatSearchVisible: boolean = false;
+  @State private appearanceTheme: string = 'system';
+  @State private wallpaperColor: string = '';
+  @State private wallpaperDoodles: boolean = true;
+  @State private wallpaperPicture: string = '';
   @State private tab: number = 3;
   @State private category: number = 0;
   @State private listFilter: string = '';
   @State private panel: string = '';
   @State private calls: CallEntry[] = [];
+  @State private callsState: string = 'idle';
   @State private favorites: string[] = [];
   @State private lists: ChatList[] = [];
   @State private statuses: StatusEntry[] = [];
@@ -269,6 +294,14 @@ struct Index {
   @State private photoPath: string = '';
   @State private photoChat: string = '';
   @State private preparingPhoto: boolean = false;
+  @State private composerTray: string = '';
+  @State private attachmentText: string = '';
+  @State private attachmentDetail: string = '';
+  @State private contactToShare: DirectoryEntry | null = null;
+  @State private pollMultiple: boolean = true;
+  @State private documentUri: string = '';
+  @State private documentName: string = '';
+  @State private replyTo: ChatMessage | null = null;
   @State private cameraError: string = '';
   @State private missedOnly: boolean = false;
   @State private selectedCall: CallEntry | null = null;
@@ -305,13 +338,23 @@ struct Index {
   private lastSentChat: string = '';
   private lastSentDraft: string = '';
   private lastSentPhoto: string = '';
+  private lastSentReply: string = '';
+  private sendingAttachment: boolean = false;
   private readonly drafts: Map<string, string> = new Map();
+  private readonly replyDrafts: Map<string, ChatMessage> = new Map();
   private readonly scroller: Scroller = new Scroller();
+  private readonly conversationScroller: Scroller = new Scroller();
+  private chatSearchHandled: boolean = false;
+  private appearanceLoaded: boolean = false;
   private readonly messageSource: ChatMessages = new ChatMessages();
   private readonly visibleAvatars: Set<string> = new Set();
   private readonly avatarRequested: Map<string, number> = new Map();
 
   onPageShow(): void {
+    if (!this.appearanceLoaded) {
+      this.appearanceLoaded = true;
+      void this.loadAppearance();
+    }
     if (!native || typeof native.snapshot !== 'function') {
       this.status = 'native_error';
       this.feedback = '无法加载消息核心。';
@@ -354,12 +397,16 @@ struct Index {
     if (this.selected.length === 0) {
       if (this.tab === 3 && this.showArchived) {
         this.showArchived = false;
-        this.search = '';
+        this.resetChatSearch();
         return true;
       }
       return false;
     }
-    this.closeChat();
+    if (this.composerTray.length > 0) {
+      this.composerTray = '';
+    } else {
+      this.closeChat();
+    }
     return true;
   }
 
@@ -418,6 +465,19 @@ struct Index {
       if (!snapshot.sendFailed && this.lastSentPhoto.length > 0 && this.lastSentPhoto === this.photoPath) {
         this.clearPhoto();
       }
+      if (!snapshot.sendFailed && this.lastSentReply.length > 0 &&
+        this.replyDrafts.get(this.lastSentChat)?.id === this.lastSentReply) {
+        this.replyDrafts.delete(this.lastSentChat);
+        if (this.selected === this.lastSentChat && this.replyTo?.id === this.lastSentReply) {
+          this.replyTo = null;
+        }
+      }
+      if (this.sendingAttachment && !snapshot.sendFailed && this.selected === this.lastSentChat) {
+        this.composerTray = '';
+        this.documentUri = '';
+      }
+      this.sendingAttachment = false;
+      this.lastSentReply = '';
       this.lastSentPhoto = '';
       this.lastSentChat = '';
       this.lastSentDraft = '';
@@ -428,6 +488,7 @@ struct Index {
       this.panel = '';
       this.clearPhoto();
       this.category = 0;
+      this.resetChatSearch();
       this.listFilter = '';
       this.askedForFavorites = false;
       this.askedForCalls = false;
@@ -436,12 +497,15 @@ struct Index {
       this.avatarRequested.clear();
       this.draft = '';
       this.drafts.clear();
+      this.replyDrafts.clear();
+      this.replyTo = null;
     }
     // Keep metadata-only conversations in the native archive for history backfill.
     this.chats = snapshot.chats
       .filter((chat: RecentChat): boolean => chat.preview.length > 0)
       .map((chat: RecentChat): ChatRow => this.chatRow(chat));
     this.calls = snapshot.shell.calls;
+    this.callsState = snapshot.shell.callsState;
     this.favorites = snapshot.shell.favorites;
     this.lists = snapshot.shell.lists;
     this.statuses = snapshot.shell.statuses.filter((entry: StatusEntry): boolean =>
@@ -548,6 +612,7 @@ struct Index {
   private async takePhoto(): Promise<void> {
     const context = this.getUIContext().getHostContext() as common.UIAbilityContext;
     const path = context.cacheDir + '/camera-' + Date.now().toString() + '.jpg';
+    const chat = this.selected;
     let keep = false;
     try {
       const file = await fileIo.open(path, fileIo.OpenMode.WRITE_ONLY | fileIo.OpenMode.CREATE);
@@ -556,20 +621,189 @@ struct Index {
       profile.cameraPosition = camera.CameraPosition.CAMERA_POSITION_BACK;
       profile.saveUri = fileUri.getUriFromPath(path);
       const result = await cameraPicker.pick(context, [cameraPicker.PickerMediaType.PHOTO], profile);
-      if (result.resultCode === 0 && (await fileIo.stat(path)).size > 0) {
+      if (result.resultCode === 0 && this.selected === chat && (await fileIo.stat(path)).size > 0) {
         keep = true;
         this.clearPhoto();
         this.photoPath = path;
-        this.beginCompose();
+        this.photoChat = chat;
+        if (chat.length === 0) {
+          this.beginCompose();
+        }
       }
     } catch (_) {
-      this.cameraError = '无法打开相机，请重试。';
-      this.panel = 'camera';
+      if (chat.length > 0) {
+        this.feedback = '无法打开相机，请重试。';
+      } else {
+        this.cameraError = '无法打开相机，请重试。';
+        this.panel = 'camera';
+      }
     } finally {
       if (!keep) {
         void fileIo.unlink(path).catch(() => {});
       }
     }
+  }
+
+  private async choosePhoto(): Promise<void> {
+    const chat = this.selected;
+    const context = this.getUIContext().getHostContext() as common.UIAbilityContext;
+    const path = context.cacheDir + '/attachment-' + Date.now().toString() + '.jpg';
+    let keep = false;
+    try {
+      const options = new photoAccessHelper.PhotoSelectOptions();
+      options.MIMEType = photoAccessHelper.PhotoViewMIMETypes.IMAGE_TYPE;
+      options.maxSelectNumber = 1;
+      const selection = await new photoAccessHelper.PhotoViewPicker().select(options);
+      if (selection.photoUris.length === 0 || this.selected !== chat) {
+        return;
+      }
+      const source = await fileIo.open(selection.photoUris[0], fileIo.OpenMode.READ_ONLY);
+      try {
+        await fileIo.copyFile(source.fd, path);
+      } finally {
+        await fileIo.close(source);
+      }
+      if (this.selected === chat) {
+        this.clearPhoto();
+        this.photoPath = path;
+        this.photoChat = chat;
+        keep = true;
+      }
+    } catch (_) {
+      this.feedback = '无法读取选中的照片。';
+    } finally {
+      if (!keep) {
+        void fileIo.unlink(path).catch(() => {});
+      }
+    }
+  }
+
+  private openAttachment(kind: string): void {
+    this.attachmentText = '';
+    this.attachmentDetail = '';
+    this.contactToShare = null;
+    this.documentUri = '';
+    this.documentName = '';
+    this.feedback = '';
+    this.composerTray = kind;
+    if (kind === 'contact') {
+      native.shellAction('contacts', '');
+    }
+  }
+
+  private queueAttachment(payload: string, bytes: Uint8Array = new Uint8Array(0)): void {
+    if (this.sending || !native.sendAttachment(this.selected, payload, bytes)) {
+      this.feedback = '无法发送附件，请检查输入和连接。';
+      return;
+    }
+    this.sending = true;
+    this.sendingAttachment = true;
+    this.lastSentChat = this.selected;
+    this.lastSentDraft = '';
+    this.lastSentPhoto = '';
+    this.lastSentReply = '';
+    this.feedback = '';
+  }
+
+  private async chooseDocument(): Promise<void> {
+    const chat = this.selected;
+    const context = this.getUIContext().getHostContext() as common.UIAbilityContext;
+    this.openAttachment('document');
+    try {
+      const options = new picker.DocumentSelectOptions();
+      options.maxSelectNumber = 1;
+      const files = await new picker.DocumentViewPicker(context).select(options);
+      const uri = files[0];
+      if (uri && this.selected === chat && this.composerTray === 'document') {
+        this.documentUri = uri;
+        this.documentName = decodeURIComponent(uri.split('/').pop() ?? '文档').slice(0, 230);
+      }
+    } catch (_) {
+      this.feedback = '无法打开文件选择器。';
+    }
+  }
+
+  private async sendDocument(): Promise<void> {
+    if (!this.documentUri || this.preparingPhoto || this.sending) {
+      return;
+    }
+    const chat = this.selected;
+    const uri = this.documentUri;
+    this.preparingPhoto = true;
+    try {
+      const file = await fileIo.open(uri, fileIo.OpenMode.READ_ONLY);
+      try {
+        const size = (await fileIo.stat(file.fd)).size;
+        if (size <= 0 || size > 25 * 1024 * 1024) {
+          this.feedback = '请选择 25 MB 以内的非空文档。';
+          return;
+        }
+        const buffer = new ArrayBuffer(size);
+        const read = await fileIo.read(file.fd, buffer);
+        if (read !== size) {
+          this.feedback = '未能完整读取文件，请重新选择。';
+        } else if (this.selected === chat && this.documentUri === uri) {
+          this.queueAttachment(JSON.stringify({ kind: 'document', name: this.documentName }), new Uint8Array(buffer));
+        }
+      } finally {
+        await fileIo.close(file);
+      }
+    } catch (_) {
+      this.feedback = '无法读取选中的文档。';
+    } finally {
+      this.preparingPhoto = false;
+    }
+  }
+
+  private sendStructuredAttachment(): void {
+    const title = this.attachmentText.trim();
+    if (this.composerTray === 'location') {
+      const latitude = Number(title);
+      const longitude = Number(this.attachmentDetail.trim());
+      if (!title || !this.attachmentDetail.trim() || !Number.isFinite(latitude) || !Number.isFinite(longitude) ||
+        Math.abs(latitude) > 90 || Math.abs(longitude) > 180) {
+        this.feedback = '请输入有效的纬度和经度。';
+        return;
+      }
+      this.queueAttachment(JSON.stringify({ kind: 'location', latitude: latitude, longitude: longitude }));
+    } else if (this.composerTray === 'poll') {
+      const options = this.attachmentDetail.split('\n').map((item: string): string => item.trim())
+        .filter((item: string): boolean => item.length > 0);
+      if (!title || options.length < 2 || options.length > 12 || new Set(options).size !== options.length) {
+        this.feedback = '请输入投票问题和 2 至 12 个不同的选项。';
+        return;
+      }
+      this.queueAttachment(JSON.stringify({ kind: 'poll', title: title, options: options, multiple: this.pollMultiple }));
+    } else if (this.composerTray === 'contact' && this.contactToShare !== null) {
+      this.queueAttachment(JSON.stringify({
+        kind: 'contact', name: this.contactToShare.title, number: this.contactToShare.id.split('@')[0]
+      }));
+    } else if (this.composerTray === 'event') {
+      const parts = this.attachmentDetail.trim().match(/^(\d{4})-(\d{2})-(\d{2}) (\d{2}):(\d{2})$/);
+      if (!title || parts === null) {
+        this.feedback = '请输入活动名称和本机时间，格式为 YYYY-MM-DD HH:mm。';
+        return;
+      }
+      const start = new Date(Number(parts[1]), Number(parts[2]) - 1, Number(parts[3]), Number(parts[4]), Number(parts[5]));
+      if (start.getMonth() !== Number(parts[2]) - 1 || start.getDate() !== Number(parts[3]) ||
+        start.getHours() !== Number(parts[4]) || start.getMinutes() !== Number(parts[5]) ||
+        start.getTime() <= Date.now()) {
+        this.feedback = '请选择有效的未来时间。';
+        return;
+      }
+      this.queueAttachment(JSON.stringify({ kind: 'event', title: title, start: Math.floor(start.getTime() / 1000) }));
+    }
+  }
+
+  private startReply(message: ChatMessage): void {
+    this.replyTo = message;
+    this.replyDrafts.set(message.chat, message);
+    this.composerTray = '';
+  }
+
+  private cancelReply(): void {
+    this.replyDrafts.delete(this.selected);
+    this.replyTo = null;
   }
 
   private beginCompose(): void {
@@ -616,7 +850,7 @@ struct Index {
       this.category = 4;
       this.listFilter = name;
       this.showArchived = false;
-      this.search = '';
+      this.resetChatSearch();
     }
   }
 
@@ -739,6 +973,8 @@ struct Index {
     this.title = chat.title;
     this.updateMessages([]);
     this.draft = this.drafts.get(chat.id) ?? '';
+    this.replyTo = this.replyDrafts.get(chat.id) ?? null;
+    this.composerTray = '';
     this.feedback = '';
     this.moreLocal = false;
     this.loadHistory(false);
@@ -797,13 +1033,15 @@ struct Index {
     const chat = this.selected;
     const text = this.draft;
     const path = chat === this.photoChat ? this.photoPath : '';
+    const target = this.replyTo;
+    const reply = target === null ? '' : JSON.stringify({ id: target.id, author: target.author, outgoing: target.outgoing });
     let queued = false;
     if (path.length > 0) {
       this.preparingPhoto = true;
       try {
         const bytes = await this.encodePhoto(path);
         if (this.selected === chat && this.photoPath === path) {
-          queued = native.sendPhoto(chat, text, bytes);
+          queued = native.sendPhoto(chat, text, bytes, reply);
         }
       } catch (_) {
         this.feedback = '无法读取这张照片。';
@@ -812,7 +1050,7 @@ struct Index {
         this.preparingPhoto = false;
       }
     } else {
-      queued = native.send(chat, text);
+      queued = reply.length > 0 ? native.sendReply(chat, text, reply) : native.send(chat, text);
     }
     if (!queued) {
       this.feedback = '当前无法发送，请检查连接。';
@@ -821,6 +1059,8 @@ struct Index {
     this.lastSentChat = chat;
     this.lastSentDraft = text;
     this.lastSentPhoto = path;
+    this.lastSentReply = target?.id ?? '';
+    this.composerTray = '';
     this.feedback = '';
     this.sending = true;
   }
@@ -871,6 +1111,113 @@ struct Index {
 
   private rootVisible(): boolean {
     return this.localReady || this.status === 'online';
+  }
+
+  private resetChatSearch(): void {
+    this.search = '';
+    this.chatSearchVisible = false;
+    this.chatSearchHandled = false;
+  }
+
+  private trackChatSearch(offset: number): void {
+    if (this.chatSearchHandled || this.search.trim().length > 0) {
+      return;
+    }
+    if ((!this.chatSearchVisible && offset >= CHAT_SEARCH_DRAG &&
+      this.conversationScroller.currentOffset().yOffset <= 1) ||
+      (this.chatSearchVisible && offset <= -CHAT_SEARCH_DRAG)) {
+      this.chatSearchHandled = true;
+      if (this.chatSearchVisible) {
+        this.getUIContext().getFocusController().clearFocus();
+      }
+      this.chatSearchVisible = !this.chatSearchVisible;
+    }
+  }
+
+  private applyColorMode(context: common.UIAbilityContext): void {
+    const mode = this.appearanceTheme === 'dark' ? ConfigurationConstant.ColorMode.COLOR_MODE_DARK :
+      this.appearanceTheme === 'light' ? ConfigurationConstant.ColorMode.COLOR_MODE_LIGHT :
+        ConfigurationConstant.ColorMode.COLOR_MODE_NOT_SET;
+    context.getApplicationContext().setColorMode(mode);
+  }
+
+  private async loadAppearance(): Promise<void> {
+    const context = this.getUIContext().getHostContext() as common.UIAbilityContext;
+    try {
+      const store = await preferences.getPreferences(context, 'chatAppearance');
+      const theme = await store.get('theme', 'system');
+      const color = await store.get('wallpaperColor', '');
+      const doodles = await store.get('wallpaperDoodles', true);
+      const picture = await store.get('wallpaperPicture', false);
+      this.appearanceTheme = typeof theme === 'string' ? theme : 'system';
+      this.wallpaperColor = typeof color === 'string' ? color : '';
+      this.wallpaperDoodles = doodles === true;
+      if (picture === true && await fileIo.access(context.filesDir + '/chat-wallpaper')) {
+        this.wallpaperPicture = fileUri.getUriFromPath(context.filesDir + '/chat-wallpaper');
+      }
+      this.applyColorMode(context);
+    } catch (_) {
+      // An unavailable preferences store leaves the built-in defaults active.
+    }
+  }
+
+  private async saveAppearance(): Promise<void> {
+    const context = this.getUIContext().getHostContext() as common.UIAbilityContext;
+    try {
+      this.applyColorMode(context);
+      const store = await preferences.getPreferences(context, 'chatAppearance');
+      await store.put('theme', this.appearanceTheme);
+      await store.put('wallpaperColor', this.wallpaperColor);
+      await store.put('wallpaperDoodles', this.wallpaperDoodles);
+      await store.put('wallpaperPicture', this.wallpaperPicture.length > 0);
+      await store.flush();
+    } catch (_) {
+      this.feedback = '外观设置暂未保存。';
+    }
+  }
+
+  private async selectWallpaper(): Promise<void> {
+    const context = this.getUIContext().getHostContext() as common.UIAbilityContext;
+    const path = context.filesDir + '/chat-wallpaper';
+    const temporary = path + '.pending';
+    try {
+      const options = new photoAccessHelper.PhotoSelectOptions();
+      options.MIMEType = photoAccessHelper.PhotoViewMIMETypes.IMAGE_TYPE;
+      options.maxSelectNumber = 1;
+      const result = await new photoAccessHelper.PhotoViewPicker().select(options);
+      if (result.photoUris.length === 0) {
+        return;
+      }
+      const source = await fileIo.open(result.photoUris[0], fileIo.OpenMode.READ_ONLY);
+      try {
+        await fileIo.copyFile(source.fd, temporary);
+      } finally {
+        await fileIo.close(source);
+      }
+      await fileIo.rename(temporary, path);
+      this.wallpaperPicture = fileUri.getUriFromPath(path);
+      await this.saveAppearance();
+    } catch (_) {
+      this.feedback = '无法读取选中的背景图片。';
+    } finally {
+      void fileIo.unlink(temporary).catch(() => {});
+    }
+  }
+
+  private bubbleFill(outgoing: boolean): ResourceColor {
+    if (this.appearanceTheme === 'messages') {
+      return outgoing ? $r('app.color.zap_messages_out') : $r('app.color.zap_messages_in');
+    }
+    return outgoing ? BUBBLE_OUT : BUBBLE_IN;
+  }
+
+  private chatBackdrop(): ResourceColor {
+    return this.wallpaperColor || (this.appearanceTheme === 'messages' ? $r('app.color.zap_messages_canvas') : CHAT_CANVAS);
+  }
+
+  private tapAppearance(): void {
+    this.feedback = '';
+    this.panel = 'appearance';
   }
 
   private matchingChats(): ChatRow[] {
@@ -946,11 +1293,44 @@ struct Index {
 
   @Builder
   private delivery(message: ChatMessage) {
-    Text(message.delivery >= 2 ? '✓✓' : message.delivery === 1 ? '✓' : '')
-      .fontSize(12).fontWeight(FontWeight.Medium).fontColor(message.delivery >= 3 ? READ_TICK : MUTED)
+    Image(message.delivery >= 3 ? $r('app.media.delivery_ticks_read')
+      : message.delivery === 2 ? $r('app.media.delivery_ticks') : $r('app.media.delivery_tick'))
+      .width(message.delivery >= 2 ? 16 : 13).height(13).objectFit(ImageFit.Contain)
       .accessibilityText(message.delivery >= 3 ? '已读，消息信息' :
         message.delivery === 2 ? '已送达，消息信息' : '已发送，消息信息')
       .onClick(() => { this.receiptInfo = message; });
+  }
+
+  private compactMessage(message: ChatMessage): boolean {
+    if (message.text.includes('\n') || this.conversationWidth <= 0 || message.timestamp <= 0) {
+      return false;
+    }
+    const context = this.getUIContext();
+    const textWidth = context.px2vp(context.getMeasureUtils().measureText({
+      textContent: message.text, fontSize: 16
+    }));
+    const group = !message.outgoing && message.chat.endsWith('@g.us');
+    return textWidth + (message.outgoing && message.delivery > 0 ? 80 : 58) <
+      (this.conversationWidth - (group ? 66 : 30)) * (group ? 0.76 : 0.83);
+  }
+
+  @Builder
+  private bubbleMetadata(message: ChatMessage) {
+    Row({ space: 3 }) {
+      if (message.timestamp > 0) {
+        Text(messageClock(message.timestamp)).fontSize(11).fontColor(BUBBLE_META).maxLines(1);
+      }
+      if (message.outgoing && message.delivery > 0) {
+        this.delivery(message);
+      }
+    }.alignItems(VerticalAlign.Center);
+  }
+
+  @Builder
+  private bubbleText(message: ChatMessage) {
+    Text(message.text).fontSize(16).fontColor(this.appearanceTheme === 'messages'
+      ? message.outgoing ? $r('app.color.zap_messages_ink') : $r('app.color.zap_messages_text')
+      : BUBBLE_TEXT).copyOption(CopyOptions.LocalDevice);
   }
 
   @Builder
@@ -958,8 +1338,8 @@ struct Index {
     Row({ space: 11 }) {
       if (this.selected.length > 0) {
         Button({ type: ButtonType.Circle }) {
-          SymbolGlyph($r('sys.symbol.chevron_left')).fontSize(19).fontColor([INK]);
-        }.width(40).height(40).backgroundColor(PAPER)
+          SymbolGlyph($r('sys.symbol.chevron_left')).fontSize(19).fontColor([BUBBLE_TEXT]);
+        }.width(40).height(40).backgroundColor($r('app.color.zap_composer'))
           .accessibilityText(this.showingInfo || this.receiptInfo !== null ? '返回消息' : '返回会话列表')
           .onClick(() => {
             if (this.receiptInfo !== null) {
@@ -973,10 +1353,10 @@ struct Index {
         Row({ space: 10 }) {
           this.avatar(this.title, 38, this.selected);
           Column({ space: 3 }) {
-            Text(this.title).fontSize(17).fontWeight(FontWeight.Bold).fontColor(INK)
+            Text(this.title).fontSize(17).fontWeight(FontWeight.Bold).fontColor(BUBBLE_TEXT)
               .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis });
             if (this.status !== 'online' || this.selected.endsWith('@g.us')) {
-              Text(this.status === 'online' ? '群聊' : this.connectionLabel()).fontSize(12).fontColor(MUTED);
+              Text(this.status === 'online' ? '群聊' : this.connectionLabel()).fontSize(12).fontColor(BUBBLE_META);
             }
           }.alignItems(HorizontalAlign.Start).layoutWeight(1);
         }.layoutWeight(1).onClick(() => this.openChatInfo())
@@ -985,7 +1365,8 @@ struct Index {
         Text('WhatsAqq').fontSize(23).fontWeight(FontWeight.Bold).fontColor(INK);
       }
     }.width('100%').padding({ left: 14, right: 16, top: 9, bottom: 9 })
-      .backgroundColor(WHITE).borderWidth({ bottom: 1 }).borderColor(LINE);
+      .backgroundColor(this.selected.length > 0 ? $r('app.color.zap_chat_panel') : WHITE)
+      .borderWidth({ bottom: 1 }).borderColor($r('app.color.zap_bubble_body_border'));
   }
 
   @Builder
@@ -1065,7 +1446,7 @@ struct Index {
     }.width('100%').height(48).padding({ left: 14, right: 12 })
       .onClick(() => {
         this.showArchived = true;
-        this.search = '';
+        this.resetChatSearch();
       });
   }
 
@@ -1077,33 +1458,30 @@ struct Index {
           if (this.showArchived) {
             this.iconButton($r('sys.symbol.chevron_left'), '返回全部会话', () => {
               this.showArchived = false;
-              this.search = '';
+              this.resetChatSearch();
             });
           } else {
-            this.iconButton($r('sys.symbol.more'), '会话菜单', () => { this.panel = 'chat-menu'; });
+            this.iconButton($r('sys.symbol.ellipsis_circle'), '会话菜单', () => { this.panel = 'chat-menu'; });
             Blank();
             this.iconButton($r('sys.symbol.camera'), '相机', () => { void this.takePhoto(); });
             this.iconButton($r('sys.symbol.plus'), '新对话', () => this.beginCompose(), true);
           }
         }.width('100%');
-        Row() {
-          Text(this.showArchived ? '已归档' : '会话').layoutWeight(1)
-            .fontSize(32).fontWeight(FontWeight.Bold).fontColor(INK);
-          if (this.status !== 'online' || this.historyBackfill > 0) {
-            Text(this.status === 'online' ? '同步历史中' : this.connectionLabel()).fontSize(12).fontColor(MUTED);
-          }
-        }.width('100%').alignItems(VerticalAlign.Bottom);
+        this.pageHeading(this.showArchived ? '已归档' : '会话',
+          this.status !== 'online' ? this.connectionLabel() : this.historyBackfill > 0 ? '同步历史中' : '');
         if (this.historyWriteFailed) {
           Text('最新会话暂未写入本机。').fontSize(13).fontColor('#855324');
         }
-        Row({ space: 8 }) {
-          SymbolGlyph($r('sys.symbol.magnifyingglass')).fontSize(18).fontColor([MUTED]);
-          TextInput({ placeholder: '搜索会话', text: this.search })
-            .type(InputType.Normal).layoutWeight(1).height(42).fontSize(15)
-            .padding({ left: 0, right: 10 })
-            .fontColor(INK).placeholderColor(MUTED).backgroundColor(Color.Transparent)
-            .onChange((value: string) => this.search = value);
-        }.width('100%').height(44).padding({ left: 14 }).backgroundColor(PAPER).borderRadius(22);
+        if (this.chatSearchVisible) {
+          Row({ space: 8 }) {
+            SymbolGlyph($r('sys.symbol.magnifyingglass')).fontSize(18).fontColor([MUTED]);
+            TextInput({ placeholder: '搜索会话', text: this.search })
+              .type(InputType.Normal).layoutWeight(1).height(42).fontSize(15)
+              .padding({ left: 0, right: 10 })
+              .fontColor(INK).placeholderColor(MUTED).backgroundColor(Color.Transparent)
+              .onChange((value: string) => this.search = value);
+          }.width('100%').height(44).padding({ left: 14 }).backgroundColor(PAPER).borderRadius(22);
+        }
         if (!this.showArchived) {
           Scroll() {
             Row({ space: 7 }) {
@@ -1117,11 +1495,13 @@ struct Index {
               }, (list: ChatList): string => list.name);
               this.chip('＋', false, () => this.startLists());
             }
-          }.width('100%').scrollable(ScrollDirection.Horizontal).scrollBar(BarState.Off);
+          }.width('100%').align(Alignment.Start)
+            .scrollable(ScrollDirection.Horizontal).scrollBar(BarState.Off);
         }
-      }.alignItems(HorizontalAlign.Start).width('100%').padding({ left: 17, right: 17, top: 10, bottom: 8 });
+      }.alignItems(HorizontalAlign.Start).width('100%')
+        .padding({ left: HOME_INSET, right: HOME_INSET, top: HOME_TOP, bottom: 8 });
 
-      List() {
+      List({ scroller: this.conversationScroller }) {
         if (!this.showArchived && this.category === 0 && this.search.length === 0 &&
           this.chats.some((chat: ChatRow): boolean => chat.archived)) {
           ListItem() { this.archivedRow(); }
@@ -1161,8 +1541,25 @@ struct Index {
       }.layoutWeight(1).width('100%').padding({ left: 8, right: 8 })
         .contentEndOffset(deviceInfo.sdkApiVersion >= FLOATING_TABS_API ? 80 : 0)
         .divider({ strokeWidth: 1, color: LINE, startMargin: 66, endMargin: 12 })
-        .scrollBar(BarState.Off);
+        .scrollBar(BarState.Off)
+        .edgeEffect(EdgeEffect.Spring, { alwaysEnabled: true })
+        .parallelGesture(PanGesture({ direction: PanDirection.Vertical, distance: CHAT_SEARCH_DRAG })
+          .onActionStart((event: GestureEvent) => {
+            this.chatSearchHandled = false;
+            this.trackChatSearch(event.offsetY);
+          })
+          .onActionUpdate((event: GestureEvent) => this.trackChatSearch(event.offsetY)));
     }.width('100%').height('100%').backgroundColor(WHITE);
+  }
+
+  @Builder
+  private pageHeading(title: string, detail: string = '') {
+    Row({ space: 10 }) {
+      Text(title).layoutWeight(1).fontSize(32).fontWeight(FontWeight.Bold).fontColor(INK);
+      if (detail.length > 0) {
+        Text(detail).fontSize(12).fontColor(MUTED);
+      }
+    }.width('100%').alignItems(VerticalAlign.Bottom);
   }
 
   @Builder
@@ -1198,10 +1595,10 @@ struct Index {
     Scroll() {
       Column({ space: 13 }) {
         Row() {
-          this.iconButton($r('sys.symbol.more'), '动态菜单', () => { this.panel = 'updates-menu'; });
+          this.iconButton($r('sys.symbol.ellipsis_circle'), '动态菜单', () => { this.panel = 'updates-menu'; });
           Blank();
         }.width('100%');
-        Text('动态').fontSize(32).fontWeight(FontWeight.Bold).fontColor(INK);
+        this.pageHeading('动态');
         this.sectionTitle('状态');
         Row({ space: 12 }) {
           this.avatar(this.accountName || 'WA', 48, this.accountPhone || this.accountLid);
@@ -1236,7 +1633,7 @@ struct Index {
           }.alignItems(HorizontalAlign.Start).width('100%').padding(12).backgroundColor(PAPER).borderRadius(16);
         }, (channel: DirectoryEntry): string => channel.id);
       }.alignItems(HorizontalAlign.Start).width('100%')
-        .padding({ left: 17, right: 17, top: 10, bottom: 95 });
+        .padding({ left: HOME_INSET, right: HOME_INSET, top: HOME_TOP, bottom: 95 });
     }.width('100%').height('100%').scrollBar(BarState.Off).backgroundColor(WHITE);
   }
 
@@ -1245,10 +1642,10 @@ struct Index {
     Column({ space: 12 }) {
       Column({ space: 12 }) {
         Row() {
-          this.iconButton($r('sys.symbol.more'), '通话菜单', () => { this.panel = 'calls-menu'; });
+          this.iconButton($r('sys.symbol.ellipsis_circle'), '通话菜单', () => { this.panel = 'calls-menu'; });
           Blank();
         }.width('100%');
-        Text('通话').fontSize(32).fontWeight(FontWeight.Bold).fontColor(INK);
+        this.pageHeading('通话');
         Row({ space: 8 }) {
           this.chip('全部', !this.missedOnly && !this.favoriteCallsOnly, () => {
             this.missedOnly = false;
@@ -1265,7 +1662,7 @@ struct Index {
           });
         }.width('100%');
         this.sectionTitle('最近通话');
-      }.alignItems(HorizontalAlign.Start).width('100%').padding({ left: 17, right: 17, top: 10 });
+      }.alignItems(HorizontalAlign.Start).width('100%').padding({ left: HOME_INSET, right: HOME_INSET, top: HOME_TOP });
       List() {
         ForEach(this.matchingCalls(),
           (call: CallEntry) => {
@@ -1289,7 +1686,9 @@ struct Index {
           }, (call: CallEntry): string => JSON.stringify([call.id, call.direction, call.duration]));
         if (this.matchingCalls().length === 0) {
           ListItem() {
-            Text(this.missedOnly ? '暂无未接记录' : this.favoriteCallsOnly ? '暂无收藏联系人的通话记录' : '暂无已同步的通话记录')
+            Text(this.callsState === 'loading' ? '正在同步通话记录' : this.callsState === 'failed' ? '通话记录同步失败'
+              : this.missedOnly ? '暂无未接记录' : this.favoriteCallsOnly ? '暂无收藏联系人的通话记录'
+              : '当前关联未收到通话记录')
               .fontSize(15).fontColor(MUTED).width('100%').textAlign(TextAlign.Center).padding(25);
           }
         }
@@ -1307,7 +1706,7 @@ struct Index {
           Blank();
           this.iconButton($r('sys.symbol.plus'), '新建社群', () => this.startCommunity(), true);
         }.width('100%');
-        Text('社群').fontSize(32).fontWeight(FontWeight.Bold).fontColor(INK);
+        this.pageHeading('社群');
         if (this.communities.length === 0) {
           Column({ space: 12 }) {
             SymbolGlyph($r('sys.symbol.person_2')).fontSize(42).fontColor([INK])
@@ -1333,7 +1732,7 @@ struct Index {
           this.chip('刷新社群', false, () => this.loadActiveTab(true, 2));
         }
       }.alignItems(HorizontalAlign.Start).width('100%')
-        .padding({ left: 17, right: 17, top: 18, bottom: 95 });
+        .padding({ left: HOME_INSET, right: HOME_INSET, top: HOME_TOP, bottom: 95 });
     }.width('100%').height('100%').scrollBar(BarState.Off).backgroundColor(WHITE);
   }
 
@@ -1356,6 +1755,7 @@ struct Index {
             this.panel = 'profile-edit';
           });
         }.width('100%');
+        this.pageHeading('我的');
         Column({ space: 12 }) {
           this.avatar(this.accountName || 'WA', 84, this.accountPhone || this.accountLid);
           Text(this.accountName || 'WhatsApp 账号').fontSize(27).fontWeight(FontWeight.Bold).fontColor(INK)
@@ -1369,7 +1769,7 @@ struct Index {
           Divider().color(LINE).margin({ left: 47 });
           this.menuRow($r('sys.symbol.message'), '已归档会话', () => {
             this.showArchived = true;
-            this.search = '';
+            this.resetChatSearch();
             this.tab = 3;
           });
         }.width('100%').backgroundColor(WHITE).borderRadius(18);
@@ -1377,8 +1777,10 @@ struct Index {
           this.menuRow($r('sys.symbol.person'), '账号', () => { this.panel = 'account'; });
           Divider().color(LINE).margin({ left: 47 });
           this.menuRow($r('sys.symbol.link'), '设备关联', () => { this.panel = 'devices'; });
+          Divider().color(LINE).margin({ left: 47 });
+          this.menuRow($r('sys.symbol.gearshape'), '聊天外观', () => this.tapAppearance());
         }.width('100%').backgroundColor(WHITE).borderRadius(18);
-      }.width('100%').padding({ left: 17, right: 17, top: 10, bottom: 95 });
+      }.width('100%').padding({ left: HOME_INSET, right: HOME_INSET, top: HOME_TOP, bottom: 95 });
     }.width('100%').height('100%').scrollBar(BarState.Off).backgroundColor(PAPER);
   }
 
@@ -1537,6 +1939,7 @@ struct Index {
       case 'lists': return '分类列表';
       case 'devices': return '设备关联';
       case 'account': return '账号';
+      case 'appearance': return '聊天外观';
       case 'settings-search': return '搜索设置';
       case 'contact-qr': return '联系二维码';
       case 'profile-edit': return '编辑资料';
@@ -1547,6 +1950,60 @@ struct Index {
       case 'calls-menu': return '通话菜单';
       default: return '动态菜单';
     }
+  }
+
+  @Builder
+  private wallpaperPalette(colors: string[], title: string) {
+    this.sectionTitle(title);
+    Flex({ wrap: FlexWrap.Wrap, justifyContent: FlexAlign.Start }) {
+      ForEach(colors, (color: string) => {
+        Button({ type: ButtonType.Circle }) {
+          if (this.wallpaperColor === color && this.wallpaperPicture.length === 0) {
+            Text('✓').fontSize(18).fontColor('#FFFFFF').textShadow({ radius: 4, color: '#242424' });
+          }
+        }.width(38).height(38).margin({ right: 8, bottom: 8 }).backgroundColor(color)
+          .border({ width: 1, color: LINE }).accessibilityText('背景颜色 ' + color)
+          .onClick(() => {
+            this.wallpaperPicture = '';
+            this.wallpaperColor = color;
+            void this.saveAppearance();
+          });
+      }, (color: string): string => color);
+    }.width('100%');
+  }
+
+  @Builder
+  private appearancePage() {
+    Column({ space: 12 }) {
+      this.sectionTitle('主题模式');
+      Flex({ wrap: FlexWrap.Wrap, justifyContent: FlexAlign.Start }) {
+        this.chip('跟随系统', this.appearanceTheme === 'system', () => { this.appearanceTheme = 'system'; void this.saveAppearance(); });
+        this.chip('浅色', this.appearanceTheme === 'light', () => { this.appearanceTheme = 'light'; void this.saveAppearance(); });
+        this.chip('深色', this.appearanceTheme === 'dark', () => { this.appearanceTheme = 'dark'; void this.saveAppearance(); });
+        this.chip('Messages', this.appearanceTheme === 'messages', () => { this.appearanceTheme = 'messages'; void this.saveAppearance(); });
+      }.width('100%');
+      this.sectionTitle('聊天背景');
+      Row({ space: 10 }) {
+        this.chip('主题默认', this.wallpaperColor.length === 0 && this.wallpaperPicture.length === 0, () => {
+          this.wallpaperColor = '';
+          this.wallpaperPicture = '';
+          void this.saveAppearance();
+        });
+        this.chip('选照片', this.wallpaperPicture.length > 0, () => { void this.selectWallpaper(); });
+      }.width('100%');
+      Row() {
+        Text('图案底纹').fontSize(16).fontColor(INK).layoutWeight(1);
+        Toggle({ type: ToggleType.Switch, isOn: this.wallpaperDoodles }).onChange((value: boolean) => {
+          this.wallpaperDoodles = value;
+          void this.saveAppearance();
+        });
+      }.width('100%');
+      this.wallpaperPalette(LIGHT_WALLPAPERS, '浅色背景');
+      this.wallpaperPalette(DARK_WALLPAPERS, '深色背景');
+      if (this.feedback.length > 0) {
+        Text(this.feedback).fontSize(14).fontColor(MUTED);
+      }
+    }.width('100%').padding(17).alignItems(HorizontalAlign.Start);
   }
 
   @Builder
@@ -1582,9 +2039,10 @@ struct Index {
             this.menuRow($r('sys.symbol.archivebox'), '已归档会话', () => {
               this.panel = '';
               this.showArchived = true;
-              this.search = '';
+              this.resetChatSearch();
             });
             this.menuRow($r('sys.symbol.plus'), '管理分类', () => this.startLists());
+            this.menuRow($r('sys.symbol.gearshape'), '聊天外观', () => this.tapAppearance());
           }.width('100%').padding(17);
         } else if (this.panel === 'calls-menu') {
           Column({ space: 12 }) {
@@ -1631,6 +2089,8 @@ struct Index {
                 .fontSize(14).fontColor(MUTED);
             }
           }.width('100%').padding(17);
+        } else if (this.panel === 'appearance') {
+          this.appearancePage();
         } else if (this.panel === 'account') {
           Column({ space: 12 }) {
             this.avatar(this.accountName || 'WA', 76, this.accountPhone || this.accountLid);
@@ -1665,6 +2125,187 @@ struct Index {
   }
 
   @Builder
+  private bubbleMenu(message: ChatMessage) {
+    Menu() {
+      MenuItem({ content: '回复' }).onClick(() => this.startReply(message));
+      if (message.outgoing && message.delivery > 0) {
+        MenuItem({ content: '消息信息' }).onClick(() => { this.receiptInfo = message; });
+      }
+    }
+  }
+
+  @Builder
+  private composerButton(icon: Resource, label: string, action: () => void) {
+    Button({ type: ButtonType.Circle }) {
+      SymbolGlyph(icon).fontSize(22).fontColor([BUBBLE_META]);
+    }.width(39).height(39).backgroundColor(Color.Transparent)
+      .accessibilityText(label).onClick(action);
+  }
+
+  @Builder
+  private attachmentIcon(symbol: Resource, caption: string, accent: string, action: () => void) {
+    Column({ space: 5 }) {
+      Stack({ alignContent: Alignment.Center }) {
+        SymbolGlyph(symbol).fontSize(23).fontColor([accent]);
+      }.width(52).height(36).backgroundColor($r('app.color.zap_chat_panel')).borderRadius(18);
+      Text(caption).fontSize(12).fontColor(BUBBLE_TEXT);
+    }.layoutWeight(1).alignItems(HorizontalAlign.Center)
+      .padding({ top: 6, bottom: 7 }).onClick(action);
+  }
+
+  @Builder
+  private attachmentGrid() {
+    Column({ space: 5 }) {
+      Row() {
+        this.attachmentIcon($r('sys.symbol.picture_on_square'), '照片', '#2786D4', () => {
+          this.composerTray = ''; void this.choosePhoto();
+        });
+        this.attachmentIcon($r('sys.symbol.camera'), '相机', '#637986', () => {
+          this.composerTray = ''; void this.takePhoto();
+        });
+        this.attachmentIcon($r('sys.symbol.mappin_and_rectangle'), '位置', '#00896F', () => this.openAttachment('location'));
+        this.attachmentIcon($r('sys.symbol.person'), '联系人', '#687D87', () => this.openAttachment('contact'));
+      }.width('100%');
+      Row() {
+        this.attachmentIcon($r('sys.symbol.doc'), '文档', '#008BB6', () => { void this.chooseDocument(); });
+        this.attachmentIcon($r('sys.symbol.list_bullet'), '投票', '#A96B08', () => this.openAttachment('poll'));
+        this.attachmentIcon($r('sys.symbol.calendar'), '活动', '#C34561', () => this.openAttachment('event'));
+        Blank().layoutWeight(1);
+      }.width('100%');
+    }.width('100%').backgroundColor($r('app.color.zap_composer')).borderRadius(21).padding(8);
+  }
+
+  @Builder
+  private attachmentEditor() {
+    Column({ space: 9 }) {
+      Row({ space: 8 }) {
+        Text(this.composerTray === 'location' ? '发送位置' : this.composerTray === 'contact' ? '分享联系人' :
+          this.composerTray === 'poll' ? '创建投票' : this.composerTray === 'event' ? '新建活动' : '发送文档')
+          .fontSize(16).fontWeight(FontWeight.Bold).fontColor(BUBBLE_TEXT).layoutWeight(1);
+        Button('关闭').fontSize(12).fontColor(BUBBLE_META).backgroundColor(Color.Transparent)
+          .onClick(() => { this.composerTray = ''; });
+      }.width('100%');
+      if (this.composerTray === 'document') {
+        Text(this.documentName || '尚未选择文档').fontColor(BUBBLE_TEXT).maxLines(1)
+          .textOverflow({ overflow: TextOverflow.Ellipsis });
+        Row({ space: 8 }) {
+          this.chip('选择文件', false, () => { void this.chooseDocument(); });
+          if (this.documentUri.length > 0) {
+            this.chip('发送文档', true, () => { void this.sendDocument(); });
+          }
+        }.width('100%');
+      } else if (this.composerTray === 'contact') {
+        TextInput({ placeholder: '搜索联系人', text: this.attachmentText }).height(38)
+          .onChange((value: string) => { this.attachmentText = value; });
+        Scroll() {
+          Column() {
+            ForEach(this.contacts.filter((item: DirectoryEntry): boolean =>
+              item.title.toLowerCase().includes(this.attachmentText.toLowerCase())), (item: DirectoryEntry) => {
+              this.chip(item.title, this.contactToShare?.id === item.id, () => { this.contactToShare = item; });
+            }, (item: DirectoryEntry): string => item.id);
+          }.width('100%').alignItems(HorizontalAlign.Start);
+        }.height(105).width('100%').scrollBar(BarState.Off);
+        if (this.contactToShare !== null) {
+          this.chip('发送所选联系人', true, () => this.sendStructuredAttachment());
+        }
+      } else {
+        TextInput({
+          placeholder: this.composerTray === 'location' ? '纬度' : this.composerTray === 'event' ? '活动名称' : '投票问题',
+          text: this.attachmentText
+        }).height(39).maxLength(120).onChange((value: string) => { this.attachmentText = value; });
+        if (this.composerTray === 'poll') {
+          TextArea({ placeholder: '每行填写一个投票选项', text: this.attachmentDetail }).height(84).maxLength(2048)
+            .onChange((value: string) => { this.attachmentDetail = value; });
+          Row() {
+            Text('允许多选').fontSize(13).fontColor(BUBBLE_TEXT).layoutWeight(1);
+            Toggle({ type: ToggleType.Switch, isOn: this.pollMultiple }).onChange((value: boolean) => { this.pollMultiple = value; });
+          }.width('100%');
+        } else {
+          TextInput({ placeholder: this.composerTray === 'location' ? '经度' : 'YYYY-MM-DD HH:mm',
+            text: this.attachmentDetail }).height(39).maxLength(32)
+            .onChange((value: string) => { this.attachmentDetail = value; });
+        }
+        Button(this.sending ? '发送中' : '发送', { type: ButtonType.Capsule }).height(38)
+          .backgroundColor('#008069').fontColor('#FFFFFF').enabled(this.status === 'online' && !this.sending)
+          .onClick(() => this.sendStructuredAttachment());
+      }
+    }.width('100%').padding(12).backgroundColor($r('app.color.zap_composer')).borderRadius(18)
+      .alignItems(HorizontalAlign.Start);
+  }
+
+  @Builder
+  private messageComposer() {
+    Column({ space: 6 }) {
+      if (this.replyTo !== null) {
+        Row({ space: 9 }) {
+          Column({ space: 3 }) {
+            Text(this.replyTo.outgoing ? '你' : this.replyTo.sender || this.title)
+              .fontSize(12).fontWeight(FontWeight.Bold).fontColor($r('app.color.zap_quote_accent'));
+            Text(this.replyTo.text).fontSize(13).fontColor(BUBBLE_META).maxLines(2)
+              .textOverflow({ overflow: TextOverflow.Ellipsis });
+          }.alignItems(HorizontalAlign.Start).layoutWeight(1);
+          Button('取消').fontSize(12).fontColor(BUBBLE_META).backgroundColor(Color.Transparent)
+            .onClick(() => this.cancelReply());
+        }.width('100%').padding({ left: 11, right: 5, top: 5, bottom: 5 })
+          .borderRadius(9).borderWidth({ left: 3 }).borderColor($r('app.color.zap_quote_accent'))
+          .backgroundColor($r('app.color.zap_quote'));
+      }
+      if (this.photoPath.length > 0 && this.photoChat === this.selected) {
+        Row({ space: 12 }) {
+          Image(fileUri.getUriFromPath(this.photoPath)).width(54).height(54)
+            .objectFit(ImageFit.Cover).borderRadius(8).accessibilityText('待发送照片');
+          Text('待发送照片').fontSize(14).fontColor(BUBBLE_TEXT).layoutWeight(1);
+          Button('移除').enabled(!this.sending && !this.preparingPhoto).onClick(() => this.clearPhoto());
+        }.width('100%').padding(6);
+      }
+      Row({ space: 3 }) {
+        this.composerButton($r('sys.symbol.plus'), '附件', () => {
+          this.composerTray = this.composerTray === 'attachment' ? '' : 'attachment';
+        });
+        this.composerButton($r('sys.symbol.face_smiling'), '表情', () => {
+          this.composerTray = this.composerTray === 'emoji' ? '' : 'emoji';
+        });
+        TextArea({ placeholder: '输入消息', text: this.draft })
+          .layoutWeight(1).constraintSize({ minHeight: 42, maxHeight: 128 })
+          .padding({ left: 4, right: 4, top: 9, bottom: 9 }).maxLength(4000).fontSize(16)
+          .fontColor(BUBBLE_TEXT).placeholderColor(BUBBLE_META).backgroundColor(Color.Transparent)
+          .onChange((value: string) => this.draft = value);
+        if (this.draft.trim().length === 0 && !(this.photoPath.length > 0 && this.photoChat === this.selected)) {
+          this.composerButton($r('sys.symbol.camera'), '拍照', () => {
+            this.composerTray = '';
+            void this.takePhoto();
+          });
+        } else {
+          Button({ type: ButtonType.Circle }) {
+            SymbolGlyph($r('sys.symbol.paperplane')).fontSize(20).fontColor(['#FFFFFF']);
+          }.width(36).height(36).backgroundColor('#008069').accessibilityText(this.sending ? '发送中' : '发送')
+            .enabled(this.status === 'online' && !this.sending && !this.preparingPhoto &&
+              (this.draft.trim().length > 0 || (this.photoPath.length > 0 && this.photoChat === this.selected)))
+            .onClick(() => { void this.send(); });
+        }
+      }.width('100%').padding({ left: 3, right: 5 }).alignItems(VerticalAlign.Bottom)
+        .backgroundColor($r('app.color.zap_composer')).borderRadius(23)
+        .border({ width: 1, color: $r('app.color.zap_bubble_body_border') });
+      if (this.composerTray === 'attachment') {
+        this.attachmentGrid();
+      } else if (this.composerTray === 'emoji') {
+        Scroll() {
+          Row({ space: 5 }) {
+            ForEach(['😀', '😂', '❤️', '👍', '🙏', '🎉', '😊', '🤔', '😢', '👀', '🔥', '✅', '🙌', '🤝'], (emoji: string) => {
+              Button(emoji).width(42).height(38).fontSize(22).backgroundColor(Color.Transparent)
+                .onClick(() => { this.draft = (this.draft + emoji).slice(0, 4000); });
+            }, (emoji: string): string => emoji);
+          }
+        }.width('100%').align(Alignment.Start).scrollable(ScrollDirection.Horizontal).scrollBar(BarState.Off);
+      }
+      if (['location', 'contact', 'document', 'poll', 'event'].includes(this.composerTray)) {
+        this.attachmentEditor();
+      }
+    }.width('100%').padding({ left: 9, right: 9, top: 5, bottom: 7 })
+      .backgroundColor($r('app.color.zap_chat_panel'));
+  }
+
+  @Builder
   private chat() {
     Stack({ alignContent: Alignment.BottomEnd }) {
       if (this.messageCount > 0) {
@@ -1680,51 +2321,60 @@ struct Index {
               Column({ space: 10 }) {
                 if (row.day.length > 0) {
                   Text(row.day)
-                    .fontSize(12).fontWeight(FontWeight.Medium).fontColor(MUTED)
+                    .fontSize(12).fontWeight(FontWeight.Medium).fontColor(BUBBLE_META)
                     .padding({ left: 10, right: 10, top: 4, bottom: 4 })
-                    .backgroundColor(AVATAR_BG).borderRadius(7).margin({ top: 9, bottom: 3 });
+                    .backgroundColor($r('app.color.zap_composer')).borderRadius(7).margin({ top: 9, bottom: 3 });
                 }
                 Row({ space: 7 }) {
                   if (!row.message.outgoing && row.message.chat.endsWith('@g.us')) {
-                    this.avatar(this.groupSender(row.message), 28, row.message.author);
+                    if (row.tailed) {
+                      this.avatar(this.groupSender(row.message), 28, row.message.author);
+                    } else {
+                      Blank().width(28);
+                    }
                   }
                   Column({ space: 4 }) {
-                    if (!row.message.outgoing && row.message.chat.endsWith('@g.us')) {
+                    if (row.tailed && !row.message.outgoing && row.message.chat.endsWith('@g.us')) {
                       Text(this.groupSender(row.message)).fontSize(13).fontWeight(FontWeight.Bold).fontColor(INK)
                         .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis });
                     }
                     if (row.message.quote.length > 0) {
                       Column({ space: 4 }) {
-                        Text('引用消息').fontSize(11).fontWeight(FontWeight.Bold).fontColor(INK);
-                        Text(row.message.quote).fontSize(13).fontColor(MUTED).maxLines(2)
+                        Text('引用消息').fontSize(11).fontWeight(FontWeight.Bold).fontColor($r('app.color.zap_quote_accent'));
+                        Text(row.message.quote).fontSize(13).fontColor(BUBBLE_META).maxLines(2)
                           .textOverflow({ overflow: TextOverflow.Ellipsis });
                       }.alignItems(HorizontalAlign.Start).padding({ left: 9, right: 9, top: 6, bottom: 6 })
-                        .backgroundColor('#E2EFEB').borderRadius(6);
+                        .backgroundColor($r('app.color.zap_quote')).borderRadius(6)
+                        .borderWidth({ left: 3 }).borderColor($r('app.color.zap_quote_accent'));
                     }
-                    Text(row.message.text).fontSize(16).fontColor(INK).copyOption(CopyOptions.LocalDevice);
-                    Row({ space: 4 }) {
-                      if (row.message.timestamp > 0) {
-                        Text(messageClock(row.message.timestamp)).fontSize(11).fontColor(MUTED);
-                      }
-                      if (row.message.outgoing && row.message.delivery > 0) {
-                        this.delivery(row.message);
-                      }
-                    }.alignSelf(ItemAlign.End);
+                    if (this.compactMessage(row.message)) {
+                      Row({ space: 7 }) {
+                        this.bubbleText(row.message);
+                        this.bubbleMetadata(row.message);
+                      }.alignItems(VerticalAlign.Bottom);
+                    } else {
+                      this.bubbleText(row.message);
+                      Row() { this.bubbleMetadata(row.message); }.alignSelf(ItemAlign.End);
+                    }
                   }.alignItems(HorizontalAlign.Start).constraintSize({
                     maxWidth: !row.message.outgoing && row.message.chat.endsWith('@g.us') ? '76%' : '83%'
                   })
-                    .padding({ top: 8, left: 12, right: 12, bottom: 7 })
-                    .backgroundColor(row.message.outgoing ? MINT : WHITE)
-                    .borderRadius(row.message.outgoing
-                      ? { topLeft: 15, topRight: 15, bottomLeft: 15, bottomRight: 4 }
-                      : { topLeft: 15, topRight: 15, bottomLeft: 4, bottomRight: 15 });
+                    .padding({ top: 6, left: 10, right: 10, bottom: 5 })
+                    .backgroundColor(this.bubbleFill(row.message.outgoing))
+                    .borderRadius({
+                      topLeft: row.tailed && !row.message.outgoing ? 2 : BUBBLE_RADIUS,
+                      topRight: row.tailed && row.message.outgoing ? 2 : BUBBLE_RADIUS,
+                      bottomLeft: BUBBLE_RADIUS,
+                      bottomRight: BUBBLE_RADIUS
+                    })
+                    .bindContextMenu(this.bubbleMenu(row.message), ResponseType.LongPress);
                 }.width('100%').alignItems(VerticalAlign.Bottom)
                   .justifyContent(row.message.outgoing ? FlexAlign.End : FlexAlign.Start);
               }.width('100%');
             }
           }, (row: MessageRow): string =>
             JSON.stringify([row.message.id, row.message.outgoing, row.message.author, row.day,
-              row.message.delivery, row.message.sender, row.message.groupDelivered, row.message.groupRead]));
+              row.tailed, row.message.delivery, row.message.sender, row.message.groupDelivered, row.message.groupRead]));
         }.width('100%').height('100%').padding({ left: 13, right: 13, top: 8, bottom: 12 })
           .cachedCount(7)
           .scrollBar(BarState.Off)
@@ -1770,30 +2420,17 @@ struct Index {
           .margin({ right: 15, bottom: 12 }).accessibilityText('回到最新消息')
           .onClick(() => this.scrollToLatest());
       }
-    }.layoutWeight(1).width('100%');
+    }.layoutWeight(1).width('100%').backgroundColor(this.chatBackdrop())
+      .backgroundImage(this.wallpaperPicture || (this.wallpaperDoodles ? $r('app.media.zapfast_wallpaper') : ''),
+        this.wallpaperPicture ? ImageRepeat.NoRepeat : ImageRepeat.XY)
+      .backgroundImageSize(this.wallpaperPicture ? ImageSize.Cover : { width: 374, height: 666 })
+      .onAreaChange((_previous: Area, current: Area) => {
+        this.conversationWidth = Number(current.width);
+      });
     if (this.feedback.length > 0) {
       Text(this.feedback).fontSize(13).fontColor('#855324').padding(6);
     }
-    if (this.photoPath.length > 0 && this.photoChat === this.selected) {
-      Row({ space: 12 }) {
-        Image(fileUri.getUriFromPath(this.photoPath)).width(60).height(60)
-          .objectFit(ImageFit.Cover).borderRadius(10).accessibilityText('待发送照片');
-        Text('待发送照片').fontSize(14).fontColor(INK).layoutWeight(1);
-        Button('移除').enabled(!this.sending && !this.preparingPhoto).onClick(() => this.clearPhoto());
-      }.width('100%').padding(10).backgroundColor(WHITE);
-    }
-    Row({ space: 8 }) {
-      TextArea({ placeholder: '输入消息', text: this.draft })
-        .layoutWeight(1).constraintSize({ minHeight: 44, maxHeight: 128 })
-        .borderRadius(15).maxLength(4000).fontSize(16).fontColor(INK)
-        .placeholderColor(MUTED).backgroundColor(PAPER)
-        .onChange((value: string) => this.draft = value);
-      Button(this.sending || this.preparingPhoto ? '发送中' : '发送', { type: ButtonType.Normal })
-        .height(44).borderRadius(14).backgroundColor(INK).fontColor(WHITE)
-        .enabled(this.status === 'online' && !this.sending && !this.preparingPhoto &&
-          (this.draft.trim().length > 0 || (this.photoPath.length > 0 && this.photoChat === this.selected)))
-        .onClick(() => { void this.send(); });
-    }.width('100%').padding({ left: 12, right: 12, top: 8, bottom: 8 }).backgroundColor(WHITE);
+    this.messageComposer();
   }
 
   @Builder
@@ -1892,6 +2529,9 @@ struct Index {
         this.header();
         this.pairing();
       }
-    }.width('100%').height('100%').backgroundColor(PAPER);
+    }.width('100%').height('100%')
+      .backgroundColor(this.selected.length > 0 && this.panel.length === 0
+        ? $r('app.color.zap_chat_panel') : WHITE)
+      .expandSafeArea([SafeAreaType.SYSTEM], [SafeAreaEdge.TOP, SafeAreaEdge.BOTTOM]);
   }
 }

@@ -104,6 +104,15 @@ impl RecentHistory {
             let Some(body) = info.message.as_option() else {
                 continue;
             };
+            if let Some(call) = super::shell::Call::from_chat_message(
+                body,
+                &chat,
+                id,
+                key.from_me.unwrap_or(false),
+                i64::try_from(sent_at).unwrap_or(0),
+            ) {
+                self.batch.calls.push(call);
+            }
             let Some(text) = message_preview(body) else {
                 continue;
             };

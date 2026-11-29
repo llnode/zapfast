@@ -10,7 +10,9 @@ extern bool wa_shell_action(const char *kind, const char *value);
 extern bool wa_group_info(const char *chat);
 extern bool wa_load_avatar(const char *target);
 extern bool wa_load_chat(const char *chat, bool older);
-extern bool wa_send_photo(const char *chat, const char *text, const uint8_t *image, size_t length);
+extern bool wa_send_attachment(const char *chat, const char *payload, const uint8_t *data, size_t length);
+extern bool wa_send_photo(const char *chat, const char *text, const uint8_t *image, size_t length, const char *reply);
+extern bool wa_send_reply(const char *chat, const char *text, const char *reply);
 extern bool wa_send(const char *chat, const char *message);
 extern char *wa_snapshot(uint32_t revision);
 extern void wa_free(char *value);
@@ -72,22 +74,58 @@ static napi_value send_text(napi_env env, napi_callback_info info)
     return boolean(env, wa_send(chat, text));
 }
 
-static napi_value send_photo(napi_env env, napi_callback_info info)
+static napi_value send_reply(napi_env env, napi_callback_info info)
 {
     size_t argc = 3;
     napi_value argv[3];
     char chat[256];
     char text[16385];
+    char reply[1024];
+    if (napi_get_cb_info(env, info, &argc, argv, NULL, NULL) != napi_ok || argc != 3 ||
+        !read_string(env, argv[0], chat, sizeof(chat)) || !read_string(env, argv[1], text, sizeof(text)) ||
+        !read_string(env, argv[2], reply, sizeof(reply))) {
+        return boolean(env, false);
+    }
+    return boolean(env, wa_send_reply(chat, text, reply));
+}
+
+static napi_value send_attachment(napi_env env, napi_callback_info info)
+{
+    size_t argc = 3;
+    napi_value argv[3];
+    char chat[256];
+    char payload[8192];
     void *bytes = NULL;
     size_t length = 0;
     napi_typedarray_type type;
     if (napi_get_cb_info(env, info, &argc, argv, NULL, NULL) != napi_ok || argc != 3 ||
+        !read_string(env, argv[0], chat, sizeof(chat)) ||
+        !read_string(env, argv[1], payload, sizeof(payload)) ||
+        napi_get_typedarray_info(env, argv[2], &type, &length, &bytes, NULL, NULL) != napi_ok ||
+        type != napi_uint8_array) {
+        return boolean(env, false);
+    }
+    return boolean(env, wa_send_attachment(chat, payload, bytes, length));
+}
+
+static napi_value send_photo(napi_env env, napi_callback_info info)
+{
+    size_t argc = 4;
+    napi_value argv[4];
+    char chat[256];
+    char text[16385];
+    char reply[1024];
+    void *bytes = NULL;
+    size_t length = 0;
+    napi_typedarray_type type;
+    if (napi_get_cb_info(env, info, &argc, argv, NULL, NULL) != napi_ok || argc != 4 ||
         !read_string(env, argv[0], chat, sizeof(chat)) || !read_string(env, argv[1], text, sizeof(text)) ||
         napi_get_typedarray_info(env, argv[2], &type, &length, &bytes, NULL, NULL) != napi_ok ||
+        !read_string(env, argv[3], reply, sizeof(reply)) ||
         type != napi_uint8_array || bytes == NULL) {
         return boolean(env, false);
     }
-    return boolean(env, wa_send_photo(chat, text, bytes, length));
+    return boolean(env, wa_send_photo(chat, text, bytes, length, reply));
 }
 
 static napi_value shell_action(napi_env env, napi_callback_info info)
@@ -161,6 +199,8 @@ static napi_value initialize(napi_env env, napi_value exports)
     const napi_property_descriptor methods[] = {
         { "start", NULL, start, NULL, NULL, NULL, napi_default, NULL },
         { "stop", NULL, stop, NULL, NULL, NULL, napi_default, NULL },
+        { "sendReply", NULL, send_reply, NULL, NULL, NULL, napi_default, NULL },
+        { "sendAttachment", NULL, send_attachment, NULL, NULL, NULL, napi_default, NULL },
         { "sendPhoto", NULL, send_photo, NULL, NULL, NULL, napi_default, NULL },
         { "shellAction", NULL, shell_action, NULL, NULL, NULL, napi_default, NULL },
         { "groupInfo", NULL, group_info, NULL, NULL, NULL, napi_default, NULL },

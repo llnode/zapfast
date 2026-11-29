@@ -1,5 +1,6 @@
 //! In-process companion session for the HarmonyOS application.
 
+mod attachment;
 mod history;
 mod recent;
 mod shell;
@@ -126,6 +127,8 @@ struct Core {
     prefetched_chats: BTreeSet<String>,
     background_history: BTreeSet<String>,
     avatar_pending: BTreeSet<String>,
+    group_requests: BTreeMap<String, GroupHistoryProgress>,
+    group_turn: u64,
 }
 
 enum Command {
@@ -133,6 +136,8 @@ enum Command {
         chat: String,
         text: String,
         image: Option<Vec<u8>>,
+        reply: Option<ReplyTarget>,
+        attachment: Option<attachment::Attachment>,
     },
     Load {
         chat: String,
@@ -149,6 +154,13 @@ enum Command {
         value: String,
     },
     Stop,
+}
+
+#[derive(Deserialize)]
+struct ReplyTarget {
+    id: String,
+    author: String,
+    outgoing: bool,
 }
 
 impl Core {
@@ -185,6 +197,8 @@ impl Core {
             prefetched_chats: BTreeSet::new(),
             background_history: BTreeSet::new(),
             avatar_pending: BTreeSet::new(),
+            group_requests: BTreeMap::new(),
+            group_turn: 0,
         }
     }
 }
@@ -219,10 +233,14 @@ fn message_preview(message: &wa::Message) -> Option<String> {
         "贴纸"
     } else if body.contact_message.is_set() || body.contacts_array_message.is_set() {
         "联系人"
+    } else if body.call_log_messsage.is_set() {
+        "通话"
     } else if body.location_message.is_set() || body.live_location_message.is_set() {
         "位置"
-    } else if body.poll_creation_message.is_set() {
+    } else if body.poll_creation_message.is_set() || body.poll_creation_message_v3.is_set() {
         "投票"
+    } else if body.event_message.is_set() {
+        "活动"
     } else {
         return None;
     };
@@ -322,11 +340,20 @@ async fn record_history(
                 return;
             }
         }
+        let includes_calls = !batch.calls.is_empty();
         let result = archive.store(batch).and_then(|()| {
             let chats = archive.chats()?;
+            let calls = if includes_calls {
+                Some(archive.calls()?)
+            } else {
+                None
+            };
             update(|snapshot| {
                 if !matches!(snapshot.status, "unlinked" | "stopping") {
                     snapshot.chats = chats;
+                    if let Some(calls) = calls {
+                        snapshot.shell.calls = calls;
+                    }
                 }
             });
             read_view(&mut archive)
@@ -346,13 +373,26 @@ fn finish_history(request: &str, status: &'static str) {
     };
     let chat = chat.clone();
     core.pending_history.remove(&chat);
-    core.background_history.remove(&chat);
+    let from_background = core.background_history.remove(&chat);
+    if from_background
+        && status != "received"
+        && let Some(progress) = core.group_requests.get_mut(&chat)
+    {
+        progress.finished = true;
+    }
     core.snapshot.history_backfill = core.background_history.len();
     core.snapshot.revision = core.snapshot.revision.wrapping_add(1);
     if core.snapshot.view == chat {
         core.snapshot.history_status = status;
         core.snapshot.revision = core.snapshot.revision.wrapping_add(1);
     }
+}
+
+#[derive(Default)]
+struct GroupHistoryProgress {
+    anchor_id: Option<String>,
+    turn: u64,
+    finished: bool,
 }
 
 struct HistoryAnchor {
@@ -464,6 +504,17 @@ fn request_history(client: &Arc<Client>, chat: String, anchor: HistoryAnchor, ba
             return;
         }
         if background {
+            if jid.is_group() {
+                core.group_turn += 1;
+                let turn = core.group_turn;
+                let progress = core.group_requests.entry(chat.clone()).or_default();
+                if progress.anchor_id.as_deref() == Some(anchor.id.as_str()) {
+                    progress.finished = true;
+                    return;
+                }
+                progress.anchor_id = Some(anchor.id.clone());
+                progress.turn = turn;
+            }
             core.background_history.insert(chat.clone());
             core.snapshot.history_backfill = core.background_history.len();
         }
@@ -497,7 +548,7 @@ fn request_history(client: &Arc<Client>, chat: String, anchor: HistoryAnchor, ba
     });
 }
 
-fn prefetch_missing_history(client: &Arc<Client>) {
+async fn prefetch_missing_history(client: &Arc<Client>, archive: ArchiveHandle) {
     let next = {
         let core = CORE.lock().expect("session state");
         if core.snapshot.status != "online"
@@ -509,20 +560,53 @@ fn prefetch_missing_history(client: &Arc<Client>) {
         core.snapshot
             .chats
             .iter()
-            .find(|chat| chat.preview.is_empty() && !core.prefetched_chats.contains(&chat.id))
-            .map(|chat| chat.id.clone())
+            .filter(|chat| !core.pending_history.contains_key(&chat.id))
+            .filter(|chat| {
+                if chat.id.ends_with("@g.us") {
+                    !core
+                        .group_requests
+                        .get(&chat.id)
+                        .is_some_and(|progress| progress.finished)
+                } else {
+                    chat.preview.is_empty() && !core.prefetched_chats.contains(&chat.id)
+                }
+            })
+            .min_by_key(|chat| {
+                let turn = core
+                    .group_requests
+                    .get(&chat.id)
+                    .map(|progress| progress.turn)
+                    .unwrap_or(0);
+                (turn, !chat.id.ends_with("@g.us"), !chat.preview.is_empty())
+            })
+            .map(|chat| (chat.id.clone(), chat.preview.is_empty()))
     };
-    if let Some(chat) = next {
-        request_history(
-            client,
-            chat,
-            HistoryAnchor {
-                id: String::new(),
-                outgoing: false,
-                timestamp: now(),
-            },
-            true,
-        );
+    let Some((chat, empty)) = next else {
+        return;
+    };
+    let anchor = if empty {
+        Some(HistoryAnchor {
+            id: String::new(),
+            outgoing: false,
+            timestamp: now(),
+        })
+    } else {
+        let key = chat.clone();
+        tokio::task::spawn_blocking(move || {
+            let mut archive = archive.lock().expect("recent archive");
+            let message = archive.first_message(&key).ok().flatten()?;
+            Some(HistoryAnchor {
+                id: message.id,
+                outgoing: message.outgoing,
+                timestamp: message.timestamp,
+            })
+        })
+        .await
+        .ok()
+        .flatten()
+    };
+    if let Some(anchor) = anchor {
+        request_history(client, chat, anchor, true);
     }
 }
 
@@ -745,19 +829,37 @@ async fn shell_action(client: &Arc<Client>, archive: ArchiveHandle, kind: String
             .await;
         }
         "favorites" | "calls" => {
-            if client.is_logged_in() {
-                let collection = if kind == "calls" {
-                    whatsapp_rust::WAPatchName::Regular
-                } else {
-                    whatsapp_rust::WAPatchName::RegularHigh
-                };
-                let client = Arc::clone(client);
-                tokio::spawn(async move {
-                    let _ = client
-                        .resync_app_state([collection], whatsapp_rust::AppStateResyncMode::Snapshot)
-                        .await;
-                });
+            let calls = kind == "calls";
+            if !client.is_logged_in() {
+                if calls {
+                    update(|snapshot| snapshot.shell.calls_state = "failed");
+                }
+                return;
             }
+            let collection = if calls {
+                whatsapp_rust::WAPatchName::Regular
+            } else {
+                whatsapp_rust::WAPatchName::RegularHigh
+            };
+            let client = Arc::clone(client);
+            tokio::spawn(async move {
+                let result = tokio::time::timeout(
+                    Duration::from_secs(35),
+                    client.resync_app_state(
+                        [collection],
+                        whatsapp_rust::AppStateResyncMode::Snapshot,
+                    ),
+                )
+                .await;
+                if calls {
+                    let synced = matches!(result, Ok(Ok(report)) if report.all_synced());
+                    update(|snapshot| {
+                        if snapshot.status == "online" {
+                            snapshot.shell.calls_state = if synced { "ready" } else { "failed" };
+                        }
+                    });
+                }
+            });
         }
         "profile-name" => {
             let name = value.trim().to_owned();
@@ -1038,6 +1140,7 @@ async fn run(
                         core.pending_history.clear();
                         core.prefetched_chats.clear();
                         core.background_history.clear();
+                        core.group_requests.clear();
                         core.avatar_pending.clear();
                     }
                 }
@@ -1367,6 +1470,15 @@ async fn run(
                 let Some(text) = message_preview(&ctx.message) else {
                     return;
                 };
+                let calls = Call::from_chat_message(
+                    &ctx.message,
+                    &source.chat.to_non_ad_string(),
+                    ctx.info.id.as_str(),
+                    source.is_from_me,
+                    ctx.info.timestamp.timestamp(),
+                )
+                .into_iter()
+                .collect();
                 let message = Message {
                     id: ctx.info.id.to_string(),
                     chat: source.chat.to_non_ad_string(),
@@ -1389,6 +1501,7 @@ async fn run(
                     archive,
                     CachedHistory {
                         count_new_incoming,
+                        calls,
                         messages: vec![message],
                         ..CachedHistory::default()
                     },
@@ -1417,12 +1530,12 @@ async fn run(
         tokio::select! {
             _ = &mut handle => break,
             _ = history_tick.tick() => {
-                prefetch_missing_history(&client);
+                prefetch_missing_history(&client, Arc::clone(&archive)).await;
                 shell::publish_statuses(Vec::new());
             },
             command = commands.recv() => {
-                let (address, text, image) = match command {
-                    Some(Command::Send { chat, text, image }) => (chat, text, image),
+                let (address, text, image, reply, attachment) = match command {
+                    Some(Command::Send { chat, text, image, reply, attachment }) => (chat, text, image, reply, attachment),
                     Some(Command::Load { chat, older }) => {
                         let Some(anchor) = load_chat(Arc::clone(&archive), chat.clone(), older).await else {
                             continue;
@@ -1460,18 +1573,56 @@ async fn run(
                     });
                     continue;
                 };
-                let sent = if let Some(bytes) = image {
+                let quoted = if let Some(reply) = reply {
+                    let archive = Arc::clone(&archive);
+                    let target = address.clone();
+                    let original = tokio::task::spawn_blocking(move || {
+                        archive.lock().expect("recent archive")
+                            .message_for_reply(&target, &reply.id, &reply.author, reply.outgoing).ok().flatten()
+                    }).await.ok().flatten();
+                    let Some(original) = original else {
+                        update(|snapshot| { snapshot.sending = false; snapshot.send_failed = true; });
+                        continue;
+                    };
+                    let participant = if original.outgoing {
+                        if chat.is_lid() { client.lid().or_else(|| client.pn()) }
+                        else { client.pn().or_else(|| client.lid()) }.map(|jid| jid.to_non_ad_string())
+                    } else {
+                        Some(original.author.clone())
+                    };
+                    let Some(participant) = participant.filter(|id| id.parse::<Jid>().is_ok()) else {
+                        update(|snapshot| { snapshot.sending = false; snapshot.send_failed = true; });
+                        continue;
+                    };
+                    use whatsapp_rust::wacore::proto_helpers::MessageBuilderExt;
+                    let mut context = wa::ContextInfo::default();
+                    context.stanza_id = Some(original.id);
+                    context.participant = Some(participant);
+                    context.quoted_message = whatsapp_rust::prelude::MessageField::some(wa::Message::text(original.text));
+                    Some(context)
+                } else { None };
+                let sent = if let Some(attachment) = attachment {
+                    attachment.send(&client, chat, image.unwrap_or_default()).await
+                } else if let Some(bytes) = image {
                     use whatsapp_rust::media::{ImageOptions, image_message};
                     use whatsapp_rust::upload::UploadOptions;
                     use whatsapp_rust::wacore::download::MediaType;
                     match client.upload(bytes, MediaType::Image, UploadOptions::default()).await {
                         Ok(upload) => {
-                            let options = if text.is_empty() { ImageOptions::default() }
+                            let mut options = if text.is_empty() { ImageOptions::default() }
                                 else { ImageOptions::default().with_caption(text.clone()) };
+                            if let Some(context) = quoted {
+                                options = options.with_context_info(Box::new(context));
+                            }
                             client.send_message(chat, image_message(upload, options)).await.ok()
                         }
                         Err(_) => None,
                     }
+                } else if let Some(context) = quoted {
+                    use whatsapp_rust::wacore::proto_helpers::MessageBuilderExt;
+                    let mut message = wa::Message::text(text.clone());
+                    message.set_context_info(context);
+                    client.send_message(chat, message).await.ok()
                 } else {
                     client.send_text(chat, text.clone()).await.ok()
                 };
@@ -1481,6 +1632,7 @@ async fn run(
                         id: sent.message_id.to_string(),
                         chat: address,
                         text: message_preview(&sent.message).unwrap_or(text),
+                        quote: quoted_text(&sent.message),
                         outgoing: true,
                         delivery: 1,
                         timestamp: now(),
@@ -1557,6 +1709,7 @@ pub unsafe extern "C" fn wa_start(
             core.pending_history.clear();
             core.prefetched_chats.clear();
             core.background_history.clear();
+            core.group_requests.clear();
             core.avatar_pending.clear();
             if let Err(status) = result {
                 core.snapshot.set_status(status);
@@ -1592,7 +1745,34 @@ pub unsafe extern "C" fn wa_send(chat: *const c_char, text: *const c_char) -> bo
     ) else {
         return false;
     };
-    enqueue_send(chat, text, None)
+    enqueue_send(chat, text, None, None, None)
+}
+
+/// Send text as a reply to an archived message.
+///
+/// # Safety
+/// All three pointers must remain readable and NUL-terminated during this call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn wa_send_reply(
+    chat: *const c_char,
+    text: *const c_char,
+    reply: *const c_char,
+) -> bool {
+    if chat.is_null() || text.is_null() || reply.is_null() {
+        return false;
+    }
+    // SAFETY: The synchronous Node-API caller owns these strings.
+    let (Ok(chat), Ok(text), Ok(reply)) = (
+        unsafe { CStr::from_ptr(chat) }.to_str(),
+        unsafe { CStr::from_ptr(text) }.to_str(),
+        unsafe { CStr::from_ptr(reply) }.to_str(),
+    ) else {
+        return false;
+    };
+    let Ok(reply) = serde_json::from_str::<ReplyTarget>(reply) else {
+        return false;
+    };
+    enqueue_send(chat, text, None, Some(reply), None)
 }
 
 /// Copy a camera JPEG owned by the synchronous Node-API caller into the send queue.
@@ -1605,6 +1785,7 @@ pub unsafe extern "C" fn wa_send_photo(
     text: *const c_char,
     image: *const u8,
     length: usize,
+    reply: *const c_char,
 ) -> bool {
     if chat.is_null()
         || text.is_null()
@@ -1625,12 +1806,66 @@ pub unsafe extern "C" fn wa_send_photo(
     if !jpeg.starts_with(&[0xff, 0xd8, 0xff]) {
         return false;
     }
-    enqueue_send(chat, text, Some(jpeg.to_vec()))
+    // SAFETY: Node-API provides a readable NUL-terminated reply selector.
+    let reply = if reply.is_null() {
+        None
+    } else {
+        let Ok(value) = unsafe { CStr::from_ptr(reply) }.to_str() else {
+            return false;
+        };
+        if value.is_empty() {
+            None
+        } else {
+            let Ok(target) = serde_json::from_str::<ReplyTarget>(value) else {
+                return false;
+            };
+            Some(target)
+        }
+    };
+    enqueue_send(chat, text, Some(jpeg.to_vec()), reply, None)
 }
 
-fn enqueue_send(chat: &str, text: &str, image: Option<Vec<u8>>) -> bool {
+/// Queue a confirmed document or structured attachment.
+///
+/// # Safety
+/// The chat and attachment JSON must be NUL-terminated. Data must be readable for length bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn wa_send_attachment(
+    chat: *const c_char,
+    payload: *const c_char,
+    data: *const u8,
+    length: usize,
+) -> bool {
+    if chat.is_null() || payload.is_null() || (length > 0 && data.is_null()) {
+        return false;
+    }
+    // SAFETY: Node-API owns all the argument buffers until this call returns.
+    let (Ok(chat), Ok(payload)) = (
+        unsafe { CStr::from_ptr(chat) }.to_str(),
+        unsafe { CStr::from_ptr(payload) }.to_str(),
+    ) else {
+        return false;
+    };
+    let Ok(attachment) = serde_json::from_str::<attachment::Attachment>(payload) else {
+        return false;
+    };
+    if !attachment.valid(length) {
+        return false;
+    }
+    // SAFETY: Non-empty input was validated and is readable for the stated length.
+    let data = (length > 0).then(|| unsafe { std::slice::from_raw_parts(data, length) }.to_vec());
+    enqueue_send(chat, "", data, None, Some(attachment))
+}
+
+fn enqueue_send(
+    chat: &str,
+    text: &str,
+    image: Option<Vec<u8>>,
+    reply: Option<ReplyTarget>,
+    attachment: Option<attachment::Attachment>,
+) -> bool {
     let text = text.trim();
-    if (text.is_empty() && image.is_none()) || text.len() > MAX_TEXT_BYTES {
+    if (text.is_empty() && image.is_none() && attachment.is_none()) || text.len() > MAX_TEXT_BYTES {
         return false;
     }
     let mut core = CORE.lock().expect("session state");
@@ -1648,6 +1883,8 @@ fn enqueue_send(chat: &str, text: &str, image: Option<Vec<u8>>) -> bool {
             chat: chat.to_owned(),
             text: text.to_owned(),
             image,
+            reply,
+            attachment,
         })
         .is_err()
     {
@@ -1757,6 +1994,9 @@ pub unsafe extern "C" fn wa_shell_action(kind: *const c_char, value: *const c_ch
     let Some(sender) = &core.sender else {
         return false;
     };
+    if kind == "calls" && core.snapshot.shell.calls_state == "loading" {
+        return true;
+    }
     if sender
         .try_send(Command::Shell {
             kind: kind.to_owned(),
@@ -1765,6 +2005,10 @@ pub unsafe extern "C" fn wa_shell_action(kind: *const c_char, value: *const c_ch
         .is_err()
     {
         return false;
+    }
+    if kind == "calls" {
+        core.snapshot.shell.calls_state = "loading";
+        core.snapshot.revision = core.snapshot.revision.wrapping_add(1);
     }
     if kind == "profile-name" {
         core.snapshot.shell.profile_save_state = "loading";

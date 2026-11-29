@@ -41,6 +41,7 @@ pub(super) struct Status {
 #[serde(rename_all = "camelCase")]
 pub(super) struct ShellSnapshot {
     pub calls: Vec<Call>,
+    pub calls_state: &'static str,
     pub favorites: Vec<String>,
     pub lists: Vec<ChatList>,
     pub statuses: Vec<Status>,
@@ -59,6 +60,7 @@ impl ShellSnapshot {
     pub const fn new() -> Self {
         Self {
             calls: Vec::new(),
+            calls_state: "idle",
             favorites: Vec::new(),
             lists: Vec::new(),
             statuses: Vec::new(),
@@ -100,6 +102,33 @@ pub(super) fn publish_statuses(entries: Vec<Status>) {
     }
 }
 
+impl Call {
+    pub fn from_chat_message(
+        message: &wa::Message,
+        chat: &str,
+        id: &str,
+        outgoing: bool,
+        timestamp: i64,
+    ) -> Option<Self> {
+        use wa::message::call_log_message::CallOutcome;
+        use whatsapp_rust::prelude::MessageExt;
+        let entry = message.get_base_message().call_log_messsage.as_option()?;
+        let direction = match entry.call_outcome {
+            Some(CallOutcome::ONGOING) => return None,
+            _ if outgoing => "outgoing",
+            Some(CallOutcome::CONNECTED | CallOutcome::ACCEPTED_ELSEWHERE) | None => "incoming",
+            _ => "missed",
+        };
+        Some(Self {
+            id: format!("chat:{chat}:{id}"),
+            chat: chat.to_owned(),
+            direction: direction.to_owned(),
+            timestamp,
+            video: entry.is_video.unwrap_or(false),
+            duration: entry.duration_secs.unwrap_or(0).max(0),
+        })
+    }
+}
 impl Call {
     pub fn parse(
         id: &str,

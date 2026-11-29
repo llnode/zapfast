@@ -6,4 +6,6 @@ export function loadChat(chat: string, older: boolean): boolean;
 export function loadAvatar(target: string): boolean;
 export function groupInfo(chat: string): boolean;
 export function shellAction(kind: string, value: string): boolean;
-export function sendPhoto(chat: string, caption: string, image: Uint8Array): boolean;
+export function sendPhoto(chat: string, caption: string, image: Uint8Array, reply: string): boolean;
+export function sendReply(chat: string, text: string, reply: string): boolean;
+export function sendAttachment(chat: string, payload: string, bytes: Uint8Array): boolean;
