@@ -7,7 +7,8 @@ mod shell;
 
 use diesel::{RunQueryDsl, SqliteConnection};
 use recent::{
-    ArchiveHandle, CachedHistory, ChatSummary, ContactName, GroupDelivery, RecentArchive,
+    ArchiveHandle, CachedHistory, ChatSummary, ContactName, GroupDelivery, MessageEdit,
+    RecentArchive,
 };
 use serde::{Deserialize, Serialize};
 use shell::{Call, ChatList, ShellSnapshot};
@@ -20,7 +21,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::sync::mpsc;
 use whatsapp_rust::client::Client;
 use whatsapp_rust::pair_code::PairCodeOptions;
-use whatsapp_rust::prelude::{Bot, Event, EventKind, Jid, MessageExt, wa};
+use whatsapp_rust::prelude::{Bot, Event, EventKind, Jid, MessageBuilderExt, MessageExt, wa};
 use whatsapp_rust::wacore::store::DevicePropsOverride;
 use whatsapp_rust::wacore::store::device::default_history_sync_config;
 use whatsapp_rust::wacore::types::presence::ReceiptType;
@@ -53,6 +54,10 @@ struct Message {
     group_delivered: i64,
     #[serde(default)]
     group_read: i64,
+    #[serde(default)]
+    reaction: String,
+    #[serde(default)]
+    edited_at: i64,
 }
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -252,6 +257,17 @@ fn message_preview(message: &wa::Message) -> Option<String> {
     )
 }
 
+fn edit_payload(message: &wa::Message) -> Option<(&wa::MessageKey, &wa::Message)> {
+    let protocol = message.get_base_message().protocol_message.as_option()?;
+    if protocol.r#type != Some(wa::message::protocol_message::Type::MESSAGE_EDIT) {
+        return None;
+    }
+    Some((
+        protocol.key.as_option()?,
+        protocol.edited_message.as_option()?,
+    ))
+}
+
 fn quoted_text(message: &wa::Message) -> String {
     message
         .context_info()
@@ -440,19 +456,35 @@ async fn load_chat(archive: ArchiveHandle, chat: String, older: bool) -> Option<
         let need_request = !chat.is_empty()
             && !more
             && (from_phone || (prefetch && items.len() <= SHORT_CHAT_PREFETCH));
-        let anchor = need_request.then(|| match items.first() {
-            Some(oldest) => HistoryAnchor {
-                id: oldest.id.clone(),
-                outgoing: oldest.outgoing,
-                timestamp: oldest.timestamp,
-            },
-            // ZapFast requests from the current time when no messages were transferred.
-            None => HistoryAnchor {
+        let refresh_receipts = prefetch
+            && !need_request
+            && (chat.ends_with("@s.whatsapp.net") || chat.ends_with("@lid"))
+            && items
+                .iter()
+                .rev()
+                .take(PHONE_BATCH as usize)
+                .any(|message| message.outgoing && message.delivery < 3);
+        let anchor = if refresh_receipts {
+            Some(HistoryAnchor {
                 id: String::new(),
                 outgoing: false,
                 timestamp: now(),
-            },
-        });
+            })
+        } else {
+            need_request.then(|| match items.first() {
+                Some(oldest) => HistoryAnchor {
+                    id: oldest.id.clone(),
+                    outgoing: oldest.outgoing,
+                    timestamp: oldest.timestamp,
+                },
+                // ZapFast requests from the current time when no messages were transferred.
+                None => HistoryAnchor {
+                    id: String::new(),
+                    outgoing: false,
+                    timestamp: now(),
+                },
+            })
+        };
         update(|snapshot| {
             snapshot.messages = items;
             snapshot.more_local = more;
@@ -816,6 +848,169 @@ fn fetch_group_info(client: &Arc<Client>, archive: ArchiveHandle, id: String) {
     });
 }
 
+#[derive(Deserialize)]
+struct MessageAction {
+    chat: String,
+    id: String,
+    author: String,
+    outgoing: bool,
+    #[serde(default)]
+    value: String,
+}
+
+fn is_forwardable_text(text: &str) -> bool {
+    !text.trim().is_empty()
+        && ![
+            "图片",
+            "视频",
+            "语音",
+            "文件",
+            "贴纸",
+            "联系人",
+            "通话",
+            "位置",
+            "投票",
+            "活动",
+        ]
+        .iter()
+        .any(|label| text.starts_with(&format!("[{label}]")))
+}
+
+async fn apply_message_action(
+    client: &Client,
+    archive: ArchiveHandle,
+    kind: &str,
+    action: MessageAction,
+) -> Option<()> {
+    let source_archive = Arc::clone(&archive);
+    let MessageAction {
+        chat,
+        id,
+        author,
+        outgoing,
+        value,
+    } = action;
+    let message = tokio::task::spawn_blocking(move || {
+        source_archive
+            .lock()
+            .ok()?
+            .message_for_reply(&chat, &id, &author, outgoing)
+            .ok()?
+    })
+    .await
+    .ok()??;
+    let jid = message.chat.parse::<Jid>().ok()?;
+    let id = whatsapp_rust::MessageId::new(&message.id).ok()?;
+    let author = if jid.is_group() && !message.outgoing {
+        message.author.parse::<Jid>().ok()
+    } else {
+        None
+    };
+    let target =
+        whatsapp_rust::MessageRef::new(&jid, id, author.as_ref(), message.outgoing).ok()?;
+    match kind {
+        "message-react" => {
+            if value.len() > 32 {
+                return None;
+            }
+            client.send_reaction(&target, &value).await.ok()?;
+            tokio::task::spawn_blocking(move || {
+                let mut archive = archive.lock().ok()?;
+                archive.save_reaction(&message, &value).ok()?;
+                read_view(&mut archive).ok()
+            })
+            .await
+            .ok()?
+        }
+        "message-delete" => {
+            client
+                .chat_actions()
+                .delete_message_for_me(&target, false, Some(message.timestamp))
+                .await
+                .ok()?;
+            tokio::task::spawn_blocking(move || {
+                let mut archive = archive.lock().ok()?;
+                archive.remove_message(&message).ok()?;
+                let chats = archive.chats().ok()?;
+                update(|snapshot| snapshot.chats = chats);
+                read_view(&mut archive).ok()
+            })
+            .await
+            .ok()?
+        }
+        "message-edit" => {
+            let text = value.trim();
+            if !message.outgoing
+                || !is_forwardable_text(&message.text)
+                || text.is_empty()
+                || text.len() > MAX_TEXT_BYTES
+                || now().saturating_sub(message.timestamp) > 15 * 60
+            {
+                return None;
+            }
+            client
+                .edit_message(whatsapp_rust::EditRequest::new(
+                    target,
+                    wa::Message::text(text),
+                ))
+                .await
+                .ok()?;
+            record_history(
+                archive,
+                CachedHistory {
+                    edits: vec![MessageEdit {
+                        chat: message.chat,
+                        id: message.id,
+                        outgoing: true,
+                        author: String::new(),
+                        text: text.to_owned(),
+                        timestamp_ms: now() * 1000,
+                    }],
+                    ..CachedHistory::default()
+                },
+                None,
+            )
+            .await;
+            Some(())
+        }
+        "message-forward" => {
+            let recipient = value.parse::<Jid>().ok()?;
+            if !supported_chat(&recipient) || !is_forwardable_text(&message.text) {
+                return None;
+            }
+            let mut context = wa::ContextInfo::default();
+            context.is_forwarded = Some(true);
+            context.forwarding_score = Some(1);
+            let mut text = wa::message::ExtendedTextMessage::default();
+            text.text = Some(message.text.clone());
+            text.context_info = whatsapp_rust::prelude::MessageField::some(context);
+            let mut payload = wa::Message::default();
+            payload.extended_text_message = whatsapp_rust::prelude::MessageField::some(text);
+            let result = client.send_message(recipient.clone(), payload).await.ok()?;
+            let message = Message {
+                id: result.message_id.to_string(),
+                chat: recipient.to_non_ad_string(),
+                text: message.text,
+                outgoing: true,
+                timestamp: now(),
+                delivery: 1,
+                ..Message::default()
+            };
+            record_history(
+                archive,
+                CachedHistory {
+                    messages: vec![message],
+                    ..CachedHistory::default()
+                },
+                None,
+            )
+            .await;
+            Some(())
+        }
+        _ => None,
+    }
+}
+
 async fn shell_action(client: &Arc<Client>, archive: ArchiveHandle, kind: String, value: String) {
     match kind.as_str() {
         "channels" | "communities" => shell::refresh_directory(client, kind == "channels"),
@@ -936,6 +1131,63 @@ async fn shell_action(client: &Arc<Client>, archive: ArchiveHandle, kind: String
             })
             .await;
         }
+        "message-react" | "message-forward" | "message-delete" | "message-edit" => {
+            let client = Arc::clone(client);
+            tokio::spawn(async move {
+                let result = match serde_json::from_str::<MessageAction>(&value) {
+                    Ok(action) if client.is_logged_in() => {
+                        apply_message_action(&client, archive, &kind, action).await
+                    }
+                    _ => None,
+                };
+                update(|snapshot| {
+                    if snapshot.status != "unlinked" {
+                        snapshot.shell.message_action_state =
+                            if result.is_some() { "ready" } else { "failed" };
+                    }
+                });
+            });
+        }
+        "compose-group" | "compose-contact" => {
+            let client = Arc::clone(client);
+            tokio::spawn(async move {
+                let Some((chat, title, contact)) =
+                    create_conversation(&client, &kind, &value).await
+                else {
+                    update(|snapshot| snapshot.shell.compose_state = "failed");
+                    return;
+                };
+                record_history(
+                    Arc::clone(&archive),
+                    CachedHistory {
+                        chats: vec![RecentChat {
+                            id: chat.clone(),
+                            title,
+                            timestamp: now(),
+                            archived: None,
+                            archive_changed_at: 0,
+                        }],
+                        names: contact.into_iter().collect(),
+                        ..CachedHistory::default()
+                    },
+                    None,
+                )
+                .await;
+                let _ = tokio::task::spawn_blocking(move || {
+                    let contacts = archive.lock().expect("recent archive").saved_contacts();
+                    update(|snapshot| {
+                        if snapshot.status == "online" {
+                            if let Ok(contacts) = contacts {
+                                snapshot.shell.contacts = contacts;
+                            }
+                            snapshot.shell.compose_chat = chat;
+                            snapshot.shell.compose_state = "ready";
+                        }
+                    });
+                })
+                .await;
+            });
+        }
         "compose" => {
             let number = value.trim();
             if !client.is_logged_in()
@@ -1004,6 +1256,93 @@ async fn shell_action(client: &Arc<Client>, archive: ArchiveHandle, kind: String
     }
 }
 
+#[derive(Deserialize)]
+struct ComposeContact {
+    name: String,
+    number: String,
+}
+
+#[derive(Deserialize)]
+struct ComposeGroup {
+    name: String,
+    members: Vec<String>,
+}
+
+async fn create_conversation(
+    client: &Client,
+    kind: &str,
+    value: &str,
+) -> Option<(String, String, Option<ContactName>)> {
+    if !client.is_logged_in() {
+        return None;
+    }
+    if kind == "compose-contact" {
+        let contact: ComposeContact = serde_json::from_str(value).ok()?;
+        let name = contact.name.trim();
+        let number = contact.number.trim();
+        if name.is_empty()
+            || name.chars().count() > 100
+            || !(7..=15).contains(&number.len())
+            || !number.bytes().all(|byte| byte.is_ascii_digit())
+        {
+            return None;
+        }
+        let jid = Jid::pn(number);
+        let registered = client
+            .contacts()
+            .is_on_whatsapp(std::slice::from_ref(&jid))
+            .await
+            .ok()?;
+        if !registered.iter().any(|item| item.is_registered) {
+            return None;
+        }
+        client
+            .chat_actions()
+            .save_contact(&jid, Some(name.to_owned()), None, false)
+            .await
+            .ok()?;
+        let id = jid.to_non_ad_string();
+        return Some((
+            id.clone(),
+            name.to_owned(),
+            Some(ContactName {
+                id,
+                name: name.to_owned(),
+                saved: true,
+            }),
+        ));
+    }
+    let group: ComposeGroup = serde_json::from_str(value).ok()?;
+    let name = group.name.trim();
+    if name.is_empty() || name.chars().count() > 100 || group.members.is_empty() {
+        return None;
+    }
+    let members: Vec<_> = group
+        .members
+        .iter()
+        .map(|value| value.parse::<Jid>())
+        .collect::<Result<_, _>>()
+        .ok()?;
+    if members
+        .iter()
+        .any(|member| !(member.is_pn() || member.is_lid()))
+    {
+        return None;
+    }
+    let options = whatsapp_rust::GroupCreateOptions::new(name).with_participants(
+        members
+            .into_iter()
+            .map(whatsapp_rust::GroupParticipantOptions::new)
+            .collect(),
+    );
+    let created = client.groups().create_group(options).await.ok()?;
+    Some((
+        created.metadata.id.to_non_ad_string(),
+        name.to_owned(),
+        None,
+    ))
+}
+
 async fn run(
     directory: &str,
     key: Zeroizing<[u8; 32]>,
@@ -1017,12 +1356,13 @@ async fn run(
     let database = SqliteDatabase::open(path.to_str().ok_or("storage_error")?, config)
         .await
         .map_err(|_| "storage_error")?;
-    let saved_link = database
+    let saved_device = database
         .list_devices()
         .await
         .map_err(|_| "storage_error")?
-        .iter()
-        .any(|device| device.id == 1 && device.linked);
+        .into_iter()
+        .find(|device| device.id == 1 && device.linked);
+    let saved_link = saved_device.is_some();
     let archive_path = path.to_str().ok_or("storage_error")?.to_owned();
     let (archive, chats, calls, favorites, lists) = tokio::task::spawn_blocking(move || {
         let mut archive = RecentArchive::open(&archive_path, &pragma).ok()?;
@@ -1049,6 +1389,17 @@ async fn run(
     .map_err(|_| "storage_error")?
     .ok_or("storage_error")?;
     update(|snapshot| {
+        if let Some(device) = saved_device {
+            snapshot.account_name = device.push_name;
+            snapshot.account_phone = device
+                .pn
+                .map(|id| id.to_non_ad_string())
+                .unwrap_or_default();
+            snapshot.account_lid = device
+                .lid
+                .map(|id| id.to_non_ad_string())
+                .unwrap_or_default();
+        }
         snapshot.chats = chats;
         snapshot.local_ready = saved_link;
         snapshot.shell.calls = calls;
@@ -1285,19 +1636,51 @@ async fn run(
                         }
                         Event::Receipt(receipt) => {
                             let source = &receipt.source;
-                            if source.is_from_me || !supported_chat(&source.chat) {
+                            if !supported_chat(&source.chat) {
                                 return;
                             }
-                            let stage = match receipt.r#type {
-                                ReceiptType::Delivered | ReceiptType::Inactive => 2,
-                                ReceiptType::Read | ReceiptType::Played => 3,
-                                _ => return,
-                            };
                             let ids: Vec<String> = receipt
                                 .message_ids
                                 .iter()
                                 .map(ToString::to_string)
                                 .collect();
+                            if matches!(
+                                receipt.r#type,
+                                ReceiptType::ReadSelf | ReceiptType::PlayedSelf
+                            ) {
+                                let forms = address_forms(&client, &source.chat).await;
+                                let _ = tokio::task::spawn_blocking(move || {
+                                    let mut archive = archive.lock().expect("recent archive");
+                                    if archive.read_through(&forms, &ids).is_ok()
+                                        && let Ok(chats) = archive.chats()
+                                    {
+                                        update(|snapshot| {
+                                            if !matches!(snapshot.status, "unlinked" | "stopping") {
+                                                snapshot.chats = chats;
+                                            }
+                                        });
+                                    }
+                                })
+                                .await;
+                                return;
+                            }
+                            let own_chat = client.pn().is_some_and(|jid| {
+                                jid.to_non_ad_string() == source.chat.to_non_ad_string()
+                            }) || client.lid().is_some_and(|jid| {
+                                jid.to_non_ad_string() == source.chat.to_non_ad_string()
+                            });
+                            if source.is_from_me
+                                && !(own_chat && receipt.r#type == ReceiptType::Sender)
+                            {
+                                return;
+                            }
+                            let stage = match receipt.r#type {
+                                ReceiptType::Delivered | ReceiptType::Inactive => 2,
+                                ReceiptType::Read | ReceiptType::Played => 3,
+                                ReceiptType::Sender if own_chat => 3,
+                                ReceiptType::Sent => 1,
+                                _ => return,
+                            };
                             if source.chat.is_group() {
                                 if !(source.sender.is_pn() || source.sender.is_lid()) {
                                     return;
@@ -1337,6 +1720,9 @@ async fn run(
                                     return;
                                 }
                                 if archive.delivery(&forms, &ids, stage).is_ok() {
+                                    if let Ok(chats) = archive.chats() {
+                                        update(|snapshot| snapshot.chats = chats);
+                                    }
                                     let _ = read_view(&mut archive);
                                 }
                             })
@@ -1467,6 +1853,37 @@ async fn run(
                 if !supported_chat(&source.chat) {
                     return;
                 }
+                if let Some((key, edited)) = edit_payload(&ctx.message) {
+                    let Some(id) = key.id.as_ref().filter(|id| !id.is_empty()) else {
+                        return;
+                    };
+                    let Some(text) = message_preview(edited) else {
+                        return;
+                    };
+                    let chat = source.chat.to_non_ad_string();
+                    let author = if source.chat.is_group() {
+                        source.sender.to_string()
+                    } else {
+                        chat.clone()
+                    };
+                    record_history(
+                        archive,
+                        CachedHistory {
+                            edits: vec![MessageEdit {
+                                chat,
+                                id: id.clone(),
+                                outgoing: source.is_from_me,
+                                author,
+                                text,
+                                timestamp_ms: ctx.info.timestamp.timestamp_millis(),
+                            }],
+                            ..CachedHistory::default()
+                        },
+                        None,
+                    )
+                    .await;
+                    return;
+                }
                 let Some(text) = message_preview(&ctx.message) else {
                     return;
                 };
@@ -1497,10 +1914,21 @@ async fn run(
                 };
                 let count_new_incoming =
                     CORE.lock().expect("session state").snapshot.view != message.chat;
+                let names = (!message.outgoing
+                    && !source.chat.is_group()
+                    && !message.sender.trim().is_empty())
+                .then(|| ContactName {
+                    id: message.chat.clone(),
+                    name: message.sender.trim().to_owned(),
+                    saved: false,
+                })
+                .into_iter()
+                .collect();
                 record_history(
                     archive,
                     CachedHistory {
                         count_new_incoming,
+                        names,
                         calls,
                         messages: vec![message],
                         ..CachedHistory::default()
@@ -1524,11 +1952,37 @@ async fn run(
         update(|snapshot| publish_account(snapshot, &client));
     }
     let mut handle = bot.spawn();
+    let started = std::time::Instant::now();
+    let mut connection_tick = tokio::time::interval(Duration::from_secs(1));
+    connection_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut history_tick = tokio::time::interval(Duration::from_secs(4));
     history_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
         tokio::select! {
             _ = &mut handle => break,
+            _ = connection_tick.tick() => {
+                let mut core = CORE.lock().expect("session state");
+                let snapshot = &mut core.snapshot;
+                if matches!(snapshot.status, "connecting" | "reconnecting" | "syncing" | "connection_retry") {
+                    let status = if client.is_session_ready() && client.is_logged_in() {
+                        "online"
+                    } else if client.is_logged_in() {
+                        "syncing"
+                    } else if snapshot.local_ready && started.elapsed() >= Duration::from_secs(15) {
+                        "connection_retry"
+                    } else {
+                        "connecting"
+                    };
+                    if status != snapshot.status {
+                        snapshot.set_status(status);
+                        if status == "online" {
+                            snapshot.local_ready = true;
+                            publish_account(snapshot, &client);
+                        }
+                        snapshot.revision = snapshot.revision.wrapping_add(1);
+                    }
+                }
+            }
             _ = history_tick.tick() => {
                 prefetch_missing_history(&client, Arc::clone(&archive)).await;
                 shell::publish_statuses(Vec::new());
@@ -1997,6 +2451,20 @@ pub unsafe extern "C" fn wa_shell_action(kind: *const c_char, value: *const c_ch
     if kind == "calls" && core.snapshot.shell.calls_state == "loading" {
         return true;
     }
+    let message_action = matches!(
+        kind,
+        "message-react" | "message-forward" | "message-delete" | "message-edit"
+    );
+    if message_action
+        && (core.snapshot.status != "online"
+            || core.snapshot.shell.message_action_state == "loading")
+    {
+        return false;
+    }
+    let composing = matches!(kind, "compose" | "compose-group" | "compose-contact");
+    if composing && core.snapshot.shell.compose_state == "loading" {
+        return false;
+    }
     if sender
         .try_send(Command::Shell {
             kind: kind.to_owned(),
@@ -2018,7 +2486,11 @@ pub unsafe extern "C" fn wa_shell_action(kind: *const c_char, value: *const c_ch
         core.snapshot.shell.community_create_state = "loading";
         core.snapshot.revision = core.snapshot.revision.wrapping_add(1);
     }
-    if kind == "compose" {
+    if message_action {
+        core.snapshot.shell.message_action_state = "loading";
+        core.snapshot.revision = core.snapshot.revision.wrapping_add(1);
+    }
+    if composing {
         core.snapshot.shell.compose_chat.clear();
         core.snapshot.shell.compose_state = "loading";
         core.snapshot.revision = core.snapshot.revision.wrapping_add(1);

@@ -2,7 +2,8 @@
 
 use super::recent::{CachedHistory, ContactName, GroupDelivery};
 use super::{
-    GroupInfo, GroupMember, Message, RecentChat, message_preview, quoted_text, supported_chat,
+    GroupInfo, GroupMember, Message, RecentChat, edit_payload, message_preview, quoted_text,
+    supported_chat,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use whatsapp_rust::prelude::{Jid, wa};
@@ -50,6 +51,7 @@ impl RecentHistory {
             .filter(|name| !name.is_empty())
             .or(conversation.name)
             .unwrap_or_default();
+        let mut peer_name = None;
         if jid.is_group() && !conversation.participant.is_empty() {
             let mut members = Vec::new();
             for participant in &conversation.participant {
@@ -113,9 +115,57 @@ impl RecentHistory {
             ) {
                 self.batch.calls.push(call);
             }
-            let Some(text) = message_preview(body) else {
+            let edit = edit_payload(body);
+            let (id, content) = match edit {
+                Some((target, content)) => {
+                    match target.id.as_ref().filter(|value| !value.is_empty()) {
+                        Some(id) => (id, content),
+                        None => continue,
+                    }
+                }
+                None => (id, body),
+            };
+            let Some(text) = message_preview(content) else {
                 continue;
             };
+            let edited_at = if edit.is_some() || body.edited_message.is_set() {
+                i64::try_from(sent_at).unwrap_or(0).saturating_mul(1000)
+            } else {
+                0
+            };
+            if !jid.is_group()
+                && key.from_me == Some(false)
+                && let Some(name) = info
+                    .push_name
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|name| !name.is_empty())
+                && peer_name.as_ref().is_none_or(|(at, _)| sent_at > *at)
+            {
+                peer_name = Some((sent_at, name.to_owned()));
+            }
+            let mut delivery: i64 = match info.status {
+                Some(wa::web_message_info::Status::READ | wa::web_message_info::Status::PLAYED) => {
+                    3
+                }
+                Some(wa::web_message_info::Status::DELIVERY_ACK) => 2,
+                Some(wa::web_message_info::Status::SERVER_ACK) => 1,
+                None if key.from_me == Some(true) && sent_at > 0 => 1,
+                _ => 0,
+            };
+            if !jid.is_group() && key.from_me == Some(true) {
+                // Direct-chat receipt entries are scoped to this outgoing message.
+                // The primary can identify the peer by its other address form.
+                for receipt in &info.user_receipt {
+                    if receipt.read_timestamp.unwrap_or(0) > 0
+                        || receipt.played_timestamp.unwrap_or(0) > 0
+                    {
+                        delivery = delivery.max(3);
+                    } else if receipt.receipt_timestamp.unwrap_or(0) > 0 {
+                        delivery = delivery.max(2);
+                    }
+                }
+            }
             if jid.is_group() && key.from_me == Some(true) {
                 for receipt in &info.user_receipt {
                     let Ok(member) = receipt.user_jid.parse::<Jid>() else {
@@ -153,18 +203,19 @@ impl RecentHistory {
                     chat.clone()
                 },
                 text,
-                quote: quoted_text(body),
+                quote: quoted_text(content),
+                edited_at,
                 outgoing: key.from_me.unwrap_or(false),
-                delivery: match info.status {
-                    Some(
-                        wa::web_message_info::Status::READ | wa::web_message_info::Status::PLAYED,
-                    ) => 3,
-                    Some(wa::web_message_info::Status::DELIVERY_ACK) => 2,
-                    Some(wa::web_message_info::Status::SERVER_ACK) => 1,
-                    _ => 0,
-                },
+                delivery,
                 timestamp: i64::try_from(sent_at).unwrap_or(0),
                 ..Message::default()
+            });
+        }
+        if let Some((_, name)) = peer_name {
+            self.batch.names.push(ContactName {
+                id: chat.clone(),
+                name,
+                saved: false,
             });
         }
         if let Some(count) = conversation
@@ -421,5 +472,35 @@ mod tests {
         assert_eq!(snapshot.chats[0].timestamp, 42);
         assert_eq!(snapshot.messages[0].text, "Fixture text");
         assert_eq!(snapshot.messages[0].chat, snapshot.chats[0].id);
+    }
+
+    #[test]
+    fn direct_history_keeps_positive_receipts_for_the_peers_other_address() {
+        use whatsapp_rust::prelude::MessageField;
+
+        let mut conversation = wa::Conversation::default();
+        conversation.id = "12025550100@s.whatsapp.net".into();
+        for (id, read_at) in [("read-fixture", 64), ("zero-fixture", 0)] {
+            let mut key = wa::MessageKey::default();
+            key.id = Some(id.into());
+            key.from_me = Some(true);
+            let mut body = wa::Message::default();
+            body.conversation = Some("Fixture text".into());
+            let mut receipt = wa::UserReceipt::default();
+            receipt.user_jid = "100000001@lid".into();
+            receipt.read_timestamp = Some(read_at);
+            let mut info = wa::WebMessageInfo::default();
+            info.key = MessageField::some(key);
+            info.message = MessageField::some(body);
+            info.message_timestamp = Some(42);
+            info.user_receipt.push(receipt);
+            let mut entry = wa::HistorySyncMsg::default();
+            entry.message = MessageField::some(info);
+            conversation.messages.push(entry);
+        }
+        let mut recent = RecentHistory::default();
+        recent.read_chat(conversation);
+        assert_eq!(recent.batch.messages[0].delivery, 3);
+        assert_eq!(recent.batch.messages[1].delivery, 1);
     }
 }

@@ -18,6 +18,8 @@ pub(super) type ArchiveHandle = Arc<Mutex<RecentArchive>>;
 #[derive(Default, Deserialize)]
 pub(super) struct CachedHistory {
     pub messages: Vec<Message>,
+    #[serde(skip)]
+    pub edits: Vec<MessageEdit>,
     pub chats: Vec<RecentChat>,
     #[serde(skip)]
     pub names: Vec<ContactName>,
@@ -31,6 +33,15 @@ pub(super) struct CachedHistory {
     pub unread: Vec<(String, i64, i64)>,
     #[serde(skip)]
     pub count_new_incoming: bool,
+}
+
+pub(super) struct MessageEdit {
+    pub chat: String,
+    pub id: String,
+    pub outgoing: bool,
+    pub author: String,
+    pub text: String,
+    pub timestamp_ms: i64,
 }
 
 pub(super) struct GroupDelivery {
@@ -58,6 +69,12 @@ struct MessageRow {
     group_delivered: i64,
     #[diesel(sql_type = BigInt)]
     group_read: i64,
+    #[diesel(sql_type = Text)]
+    reaction: String,
+    #[diesel(sql_type = Text)]
+    edited_text: String,
+    #[diesel(sql_type = BigInt)]
+    edited_at: i64,
 }
 
 #[derive(diesel::QueryableByName)]
@@ -76,6 +93,10 @@ pub(super) struct ChatSummary {
     pub timestamp: i64,
     #[diesel(sql_type = Text)]
     pub preview: String,
+    #[diesel(sql_type = BigInt)]
+    pub preview_outgoing: i64,
+    #[diesel(sql_type = BigInt)]
+    pub preview_delivery: i64,
     #[diesel(sql_type = BigInt)]
     pub archived: i64,
     #[diesel(sql_type = BigInt)]
@@ -125,6 +146,20 @@ impl RecentArchive {
                  stage INTEGER NOT NULL,
                  PRIMARY KEY (chat, id, member)
              );
+             CREATE TABLE IF NOT EXISTS whatsaqq_removed_messages (
+                 chat TEXT NOT NULL, id TEXT NOT NULL, outgoing INTEGER NOT NULL, author TEXT NOT NULL,
+                 PRIMARY KEY (chat, id, outgoing, author)
+             );
+             CREATE TABLE IF NOT EXISTS whatsaqq_message_edits (
+                 chat TEXT NOT NULL, id TEXT NOT NULL, outgoing INTEGER NOT NULL, author TEXT NOT NULL,
+                 body TEXT NOT NULL, edited_at INTEGER NOT NULL,
+                 PRIMARY KEY (chat, id, outgoing, author)
+             );
+             CREATE TABLE IF NOT EXISTS whatsaqq_own_reactions (
+                 chat TEXT NOT NULL, id TEXT NOT NULL, outgoing INTEGER NOT NULL, author TEXT NOT NULL,
+                 emoji TEXT NOT NULL,
+                 PRIMARY KEY (chat, id, outgoing, author)
+             );
              CREATE TABLE IF NOT EXISTS whatsaqq_chat_archive (
                  chat TEXT PRIMARY KEY NOT NULL,
                  archived INTEGER NOT NULL,
@@ -172,6 +207,21 @@ impl RecentArchive {
                     Self::write(connection, history)?;
                     diesel::sql_query("DELETE FROM whatsaqq_recent").execute(connection)?;
                 }
+                // Recover peer names already stored in incoming messages by older clients.
+                diesel::sql_query(
+                    "INSERT OR IGNORE INTO whatsaqq_contacts (id, name, saved)
+                     SELECT id, sender, 0 FROM (
+                         SELECT c.id, (
+                             SELECT TRIM(json_extract(CAST(m.payload AS TEXT), '$.sender'))
+                             FROM whatsaqq_messages m WHERE m.chat = c.id AND m.outgoing = 0
+                                 AND TRIM(json_extract(CAST(m.payload AS TEXT), '$.sender')) <> ''
+                             ORDER BY m.timestamp DESC, m.id DESC LIMIT 1
+                         ) AS sender FROM whatsaqq_conversations c
+                         LEFT JOIN whatsaqq_contacts n ON n.id = c.id
+                         WHERE n.id IS NULL AND (c.id LIKE '%@s.whatsapp.net' OR c.id LIKE '%@lid')
+                     ) WHERE sender IS NOT NULL",
+                )
+                .execute(connection)?;
                 Ok(())
             })
     }
@@ -239,7 +289,23 @@ impl RecentArchive {
                 .execute(connection)?;
             }
         }
+        for edit in history.edits {
+            Self::write_edit(connection, &edit)?;
+        }
         for message in history.messages {
+            if message.edited_at > 0 {
+                Self::write_edit(
+                    connection,
+                    &MessageEdit {
+                        chat: message.chat.clone(),
+                        id: message.id.clone(),
+                        outgoing: message.outgoing,
+                        author: message.author.clone(),
+                        text: message.text.clone(),
+                        timestamp_ms: message.edited_at,
+                    },
+                )?;
+            }
             Self::upsert_chat(connection, &message.chat, "", message.timestamp)?;
             if message.outgoing && message.delivery > 0 {
                 Self::upsert_delivery(connection, &message.chat, &message.id, message.delivery)?;
@@ -253,7 +319,10 @@ impl RecentArchive {
             let preview: String = message.text.chars().take(160).collect();
             let inserted = diesel::sql_query(
                 "INSERT INTO whatsaqq_messages (chat, id, author, outgoing, timestamp, preview, payload)
-                 VALUES (?, ?, ?, ?, ?, ?, ?)
+                 SELECT ?, ?, ?, ?, ?, ?, ?
+                 WHERE NOT EXISTS (
+                     SELECT 1 FROM whatsaqq_removed_messages WHERE chat = ? AND id = ? AND outgoing = ? AND author = ?
+                 )
                  ON CONFLICT (chat, id, outgoing, author) DO NOTHING",
             )
             .bind::<Text, _>(&message.chat)
@@ -263,6 +332,10 @@ impl RecentArchive {
             .bind::<BigInt, _>(message.timestamp)
             .bind::<Text, _>(&preview)
             .bind::<Binary, _>(payload.as_slice())
+            .bind::<Text, _>(&message.chat)
+            .bind::<Text, _>(&message.id)
+            .bind::<BigInt, _>(i64::from(message.outgoing))
+            .bind::<Text, _>(author)
             .execute(connection)?;
             if inserted > 0 && history.count_new_incoming && !message.outgoing {
                 diesel::sql_query(
@@ -363,14 +436,20 @@ impl RecentArchive {
 
     pub(super) fn chats(&mut self) -> Result<Vec<ChatSummary>, ArchiveError> {
         Ok(diesel::sql_query(
-            "SELECT c.id, COALESCE(NULLIF(n.name, ''), c.title) AS title, c.timestamp, COALESCE((
-                 SELECT m.preview FROM whatsaqq_messages m WHERE m.chat = c.id
-                 ORDER BY m.timestamp DESC, m.id DESC, m.outgoing DESC, m.author DESC LIMIT 1
-             ), '') AS preview, COALESCE(a.archived, 0) AS archived,
+            "SELECT c.id, COALESCE(NULLIF(n.name, ''), c.title) AS title, c.timestamp,
+                COALESCE(SUBSTR(e.body, 1, 160), m.preview, '') AS preview, COALESCE(m.outgoing, 0) AS preview_outgoing,
+                COALESCE(d.stage, 0) AS preview_delivery, COALESCE(a.archived, 0) AS archived,
                 COALESCE(u.count, 0) AS unread FROM whatsaqq_conversations c
+             LEFT JOIN whatsaqq_messages m ON m.rowid = (
+                 SELECT last.rowid FROM whatsaqq_messages last WHERE last.chat = c.id
+                 ORDER BY last.timestamp DESC, last.id DESC, last.outgoing DESC, last.author DESC LIMIT 1
+             )
+             LEFT JOIN whatsaqq_message_edits e ON e.chat = c.id AND e.id = m.id
+                 AND e.outgoing = m.outgoing AND e.author = m.author
+             LEFT JOIN whatsaqq_delivery d ON d.chat = c.id AND d.id = m.id AND m.outgoing = 1
              LEFT JOIN whatsaqq_unread u ON u.chat = c.id
              LEFT JOIN whatsaqq_chat_archive a ON a.chat = c.id
-             LEFT JOIN whatsaqq_contacts n ON n.id = c.id AND (n.saved > 0 OR c.title = '')
+             LEFT JOIN whatsaqq_contacts n ON n.id = c.id
              ORDER BY c.timestamp DESC, c.id",
         )
         .load(&mut self.connection)?)
@@ -399,6 +478,34 @@ impl RecentArchive {
             Self::set_unread(&mut self.connection, chat, 0, super::now())?;
         }
         Ok(())
+    }
+
+    pub(super) fn read_through(&mut self, chats: &[String], ids: &[String]) -> QueryResult<()> {
+        self.connection.transaction(|connection| {
+            for chat in chats {
+                for id in ids {
+                    diesel::sql_query(
+                        "UPDATE whatsaqq_unread AS unread
+                         SET count = MIN(count, (
+                             SELECT COUNT(*) FROM whatsaqq_messages newer
+                             JOIN whatsaqq_messages anchor ON anchor.chat = unread.chat
+                                 AND anchor.id = ? AND anchor.outgoing = 0
+                             WHERE newer.chat = unread.chat AND newer.outgoing = 0
+                                 AND (newer.timestamp, newer.id) > (anchor.timestamp, anchor.id)
+                         ))
+                         WHERE unread.chat = ? AND EXISTS (
+                             SELECT 1 FROM whatsaqq_messages anchor
+                             WHERE anchor.chat = unread.chat AND anchor.id = ? AND anchor.outgoing = 0
+                         )",
+                    )
+                    .bind::<Text, _>(id)
+                    .bind::<Text, _>(chat)
+                    .bind::<Text, _>(id)
+                    .execute(connection)?;
+                }
+            }
+            Ok(())
+        })
     }
 
     pub(super) fn file_call(&mut self, call: &Call) -> Result<(), ArchiveError> {
@@ -453,6 +560,64 @@ impl RecentArchive {
             .map_err(Into::into)
     }
 
+    fn write_edit(connection: &mut SqliteConnection, edit: &MessageEdit) -> QueryResult<()> {
+        diesel::sql_query(
+            "INSERT INTO whatsaqq_message_edits VALUES (?, ?, ?, ?, ?, ?)
+             ON CONFLICT (chat, id, outgoing, author) DO UPDATE
+             SET body = excluded.body, edited_at = excluded.edited_at
+             WHERE excluded.edited_at >= edited_at",
+        )
+        .bind::<Text, _>(&edit.chat)
+        .bind::<Text, _>(&edit.id)
+        .bind::<BigInt, _>(i64::from(edit.outgoing))
+        .bind::<Text, _>(if edit.outgoing { "" } else { &edit.author })
+        .bind::<Text, _>(&edit.text)
+        .bind::<BigInt, _>(edit.timestamp_ms)
+        .execute(connection)?;
+        Ok(())
+    }
+
+    pub(super) fn remove_message(&mut self, message: &Message) -> QueryResult<()> {
+        let author = if message.outgoing {
+            ""
+        } else {
+            &message.author
+        };
+        self.connection.transaction(|connection| {
+            diesel::sql_query("INSERT OR IGNORE INTO whatsaqq_removed_messages VALUES (?, ?, ?, ?)")
+                .bind::<Text, _>(&message.chat)
+                .bind::<Text, _>(&message.id)
+                .bind::<BigInt, _>(i64::from(message.outgoing))
+                .bind::<Text, _>(author)
+                .execute(connection)?;
+            diesel::sql_query("DELETE FROM whatsaqq_messages WHERE chat = ? AND id = ? AND outgoing = ? AND author = ?")
+                .bind::<Text, _>(&message.chat)
+                .bind::<Text, _>(&message.id)
+                .bind::<BigInt, _>(i64::from(message.outgoing))
+                .bind::<Text, _>(author)
+                .execute(connection)?;
+            Ok(())
+        })
+    }
+
+    pub(super) fn save_reaction(&mut self, message: &Message, emoji: &str) -> QueryResult<()> {
+        diesel::sql_query(
+            "INSERT INTO whatsaqq_own_reactions VALUES (?, ?, ?, ?, ?)
+             ON CONFLICT (chat, id, outgoing, author) DO UPDATE SET emoji = excluded.emoji",
+        )
+        .bind::<Text, _>(&message.chat)
+        .bind::<Text, _>(&message.id)
+        .bind::<BigInt, _>(i64::from(message.outgoing))
+        .bind::<Text, _>(if message.outgoing {
+            ""
+        } else {
+            &message.author
+        })
+        .bind::<Text, _>(emoji)
+        .execute(&mut self.connection)?;
+        Ok(())
+    }
+
     pub(super) fn message_for_reply(
         &mut self,
         chat: &str,
@@ -460,13 +625,34 @@ impl RecentArchive {
         author: &str,
         outgoing: bool,
     ) -> Result<Option<Message>, ArchiveError> {
-        let row: Option<CacheRow> = diesel::sql_query(
-            "SELECT payload FROM whatsaqq_messages WHERE chat = ? AND id = ? AND outgoing = ? AND author = ?",
-        ).bind::<Text,_>(chat).bind::<Text,_>(id).bind::<BigInt,_>(i64::from(outgoing))
-         .bind::<Text,_>(if outgoing { "" } else { author }).get_result(&mut self.connection).optional()?;
-        row.map(|row| serde_json::from_slice(&Zeroizing::new(row.payload)))
-            .transpose()
-            .map_err(Into::into)
+        #[derive(diesel::QueryableByName)]
+        struct OriginalRow {
+            #[diesel(sql_type = Binary)]
+            payload: Vec<u8>,
+            #[diesel(sql_type = Text)]
+            edited_text: String,
+            #[diesel(sql_type = BigInt)]
+            edited_at: i64,
+        }
+        let row: Option<OriginalRow> = diesel::sql_query(
+            "SELECT m.payload, COALESCE(e.body, '') AS edited_text, COALESCE(e.edited_at, 0) AS edited_at
+             FROM whatsaqq_messages m LEFT JOIN whatsaqq_message_edits e
+               ON e.chat = m.chat AND e.id = m.id AND e.outgoing = m.outgoing AND e.author = m.author
+             WHERE m.chat = ? AND m.id = ? AND m.outgoing = ? AND m.author = ?",
+        )
+        .bind::<Text, _>(chat).bind::<Text, _>(id).bind::<BigInt, _>(i64::from(outgoing))
+        .bind::<Text, _>(if outgoing { "" } else { author })
+        .get_result(&mut self.connection).optional()?;
+        row.map(|row| {
+            let mut message: Message = serde_json::from_slice(&Zeroizing::new(row.payload))?;
+            if row.edited_at > 0 {
+                message.text = row.edited_text;
+                message.edited_at = row.edited_at;
+            }
+            Ok::<_, serde_json::Error>(message)
+        })
+        .transpose()
+        .map_err(Into::into)
     }
 
     fn shell_value<T: serde::de::DeserializeOwned + Default>(
@@ -536,10 +722,16 @@ impl RecentArchive {
                (SELECT COUNT(*) FROM whatsaqq_group_delivery g
                 WHERE g.chat = m.chat AND g.id = m.id AND g.stage >= 2 AND m.outgoing = 1) AS group_delivered,
                (SELECT COUNT(*) FROM whatsaqq_group_delivery g
-                WHERE g.chat = m.chat AND g.id = m.id AND g.stage >= 3 AND m.outgoing = 1) AS group_read
+                WHERE g.chat = m.chat AND g.id = m.id AND g.stage >= 3 AND m.outgoing = 1) AS group_read,
+               COALESCE(r.emoji, '') AS reaction,
+               COALESCE(e.body, '') AS edited_text, COALESCE(e.edited_at, 0) AS edited_at
              FROM whatsaqq_messages m
              LEFT JOIN whatsaqq_delivery d ON d.chat = m.chat AND d.id = m.id AND m.outgoing = 1
              LEFT JOIN whatsaqq_contacts n ON n.id = m.author
+             LEFT JOIN whatsaqq_own_reactions r ON r.chat = m.chat AND r.id = m.id
+                 AND r.outgoing = m.outgoing AND r.author = m.author
+             LEFT JOIN whatsaqq_message_edits e ON e.chat = m.chat AND e.id = m.id
+                 AND e.outgoing = m.outgoing AND e.author = m.author
              WHERE m.chat = ?
              ORDER BY m.timestamp DESC, m.id DESC, m.outgoing DESC, m.author DESC LIMIT ?",
         )
@@ -556,6 +748,11 @@ impl RecentArchive {
                 message.delivery = message.delivery.max(row.delivery);
                 message.group_delivered = row.group_delivered;
                 message.group_read = row.group_read;
+                message.reaction = row.reaction;
+                if row.edited_at > 0 {
+                    message.text = row.edited_text;
+                    message.edited_at = row.edited_at;
+                }
                 if !row.sender_name.is_empty() {
                     message.sender = row.sender_name;
                 }
@@ -665,6 +862,58 @@ mod tests {
     }
 
     #[test]
+    fn restores_peer_name_and_keeps_message_actions_across_reopen() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("session.db");
+        let path = path.to_str().unwrap();
+        let key = key_pragma(&[42; 32]);
+        let chat = "12025550100@s.whatsapp.net";
+        let mut source = message(chat, 1);
+        source.sender = "Fixture contact".into();
+        source.author = chat.into();
+        let mut archive = RecentArchive::open(path, &key).unwrap();
+        archive
+            .store(CachedHistory {
+                messages: vec![source.clone()],
+                ..CachedHistory::default()
+            })
+            .unwrap();
+        archive.migrate().unwrap();
+        assert_eq!(archive.chats().unwrap()[0].title, "Fixture contact");
+        for (timestamp_ms, text) in [(3000, "Edited message"), (2000, "Older edit")] {
+            archive
+                .store(CachedHistory {
+                    edits: vec![MessageEdit {
+                        chat: chat.into(),
+                        id: source.id.clone(),
+                        outgoing: false,
+                        author: chat.into(),
+                        text: text.into(),
+                        timestamp_ms,
+                    }],
+                    ..CachedHistory::default()
+                })
+                .unwrap();
+        }
+        archive.save_reaction(&source, "👍").unwrap();
+        drop(archive);
+        let mut archive = RecentArchive::open(path, &key).unwrap();
+        let page = archive.page(chat, 10).unwrap().0;
+        assert_eq!(page[0].reaction, "👍");
+        assert_eq!(page[0].text, "Edited message");
+        assert_eq!(page[0].edited_at, 3000);
+        assert_eq!(archive.chats().unwrap()[0].preview, "Edited message");
+        archive.remove_message(&source).unwrap();
+        archive
+            .store(CachedHistory {
+                messages: vec![source],
+                ..CachedHistory::default()
+            })
+            .unwrap();
+        assert!(archive.page(chat, 10).unwrap().0.is_empty());
+    }
+
+    #[test]
     fn retains_names_archive_state_and_monotonic_receipts() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("session.db");
@@ -698,6 +947,7 @@ mod tests {
                 }],
                 groups: Vec::new(),
                 calls: Vec::new(),
+                edits: Vec::new(),
                 unread: Vec::new(),
                 count_new_incoming: false,
                 group_delivery: vec![
@@ -734,7 +984,10 @@ mod tests {
                 ..CachedHistory::default()
             })
             .unwrap();
-        assert_eq!(archive.chats().unwrap()[0].archived, 1);
+        let summaries = archive.chats().unwrap();
+        assert_eq!(summaries[0].archived, 1);
+        assert_eq!(summaries[0].preview_outgoing, 1);
+        assert_eq!(summaries[0].preview_delivery, 3);
         let (page, _) = archive.page(group, 10).unwrap();
         assert_eq!(page[0].sender, "Saved name");
         assert_eq!(page[0].delivery, 0);
@@ -759,6 +1012,14 @@ mod tests {
                 .unwrap();
         }
         assert_eq!(archive.chats().unwrap()[0].unread, 2);
+        archive
+            .read_through(&["fixture".into()], &["unknown".into()])
+            .unwrap();
+        assert_eq!(archive.chats().unwrap()[0].unread, 2);
+        archive
+            .read_through(&["fixture".into()], &["fixture-1".into()])
+            .unwrap();
+        assert_eq!(archive.chats().unwrap()[0].unread, 1);
         archive.read_chat_locally("fixture").unwrap();
         archive
             .store(CachedHistory {

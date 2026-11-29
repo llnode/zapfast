@@ -91,6 +91,10 @@
     {
       "name": "zap_messages_ink",
       "value": "#051828"
+    },
+    {
+      "name": "app_row_separator",
+      "value": "#24E9EDEF"
     }
   ]
 }
