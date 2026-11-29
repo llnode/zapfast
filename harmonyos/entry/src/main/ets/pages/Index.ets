@@ -1,6 +1,8 @@
 import { common } from '@kit.AbilityKit';
 import { deviceInfo } from '@kit.BasicServicesKit';
-import { fileIo } from '@kit.CoreFileKit';
+import { fileIo, fileUri } from '@kit.CoreFileKit';
+import { camera, cameraPicker } from '@kit.CameraKit';
+import { image } from '@kit.ImageKit';
 import native from 'libwhatsaqq.so';
 import { loadSessionKey } from '../service/SessionKey';
 import { conversationTime, messageClock, messageDay } from '../service/MessageTime';
@@ -122,6 +124,7 @@ interface RecentChat {
   timestamp: number;
   preview: string;
   archived: number;
+  unread: number;
 }
 
 interface Avatar {
@@ -143,6 +146,50 @@ interface GroupInfo {
   members: GroupMember[];
   current: boolean;
   from_messages: boolean;
+}
+
+interface ChatList {
+  name: string;
+  chats: string[];
+}
+
+interface DirectoryEntry {
+  id: string;
+  title: string;
+  subtitle: string;
+}
+
+interface CallEntry {
+  id: string;
+  chat: string;
+  direction: string;
+  timestamp: number;
+  video: boolean;
+  duration: number;
+}
+
+interface StatusEntry {
+  id: string;
+  author: string;
+  sender: string;
+  text: string;
+  timestamp: number;
+}
+
+interface ShellSnapshot {
+  calls: CallEntry[];
+  favorites: string[];
+  lists: ChatList[];
+  statuses: StatusEntry[];
+  channels: DirectoryEntry[];
+  communities: DirectoryEntry[];
+  channelsState: string;
+  communitiesState: string;
+  communityCreateState: string;
+  profileSaveState: string;
+  contacts: DirectoryEntry[];
+  composeState: string;
+  composeChat: string;
 }
 
 interface Snapshot {
@@ -168,6 +215,7 @@ interface Snapshot {
   accountLid: string;
   groupInfo: GroupInfo | null;
   groupInfoFailed: boolean;
+  shell: ShellSnapshot;
 }
 
 interface ChatRow {
@@ -176,6 +224,7 @@ interface ChatRow {
   preview: string;
   timestamp: number;
   archived: boolean;
+  unread: number;
 }
 
 @Entry
@@ -195,7 +244,37 @@ struct Index {
   @State private draft: string = '';
   @State private sending: boolean = false;
   @State private search: string = '';
-  @State private tab: number = 0;
+  @State private tab: number = 3;
+  @State private category: number = 0;
+  @State private listFilter: string = '';
+  @State private panel: string = '';
+  @State private calls: CallEntry[] = [];
+  @State private favorites: string[] = [];
+  @State private lists: ChatList[] = [];
+  @State private statuses: StatusEntry[] = [];
+  @State private channels: DirectoryEntry[] = [];
+  @State private communities: DirectoryEntry[] = [];
+  @State private contacts: DirectoryEntry[] = [];
+  @State private channelsState: string = 'idle';
+  @State private communitiesState: string = 'idle';
+  @State private communityName: string = '';
+  @State private settingsQuery: string = '';
+  @State private profileName: string = '';
+  @State private profileSaveState: string = 'idle';
+  @State private communityCreateState: string = 'idle';
+  @State private favoriteCallsOnly: boolean = false;
+  @State private composeState: string = 'idle';
+  @State private composeNumber: string = '';
+  @State private composeSearch: string = '';
+  @State private photoPath: string = '';
+  @State private photoChat: string = '';
+  @State private preparingPhoto: boolean = false;
+  @State private cameraError: string = '';
+  @State private missedOnly: boolean = false;
+  @State private selectedCall: CallEntry | null = null;
+  @State private selectedStatus: StatusEntry | null = null;
+  @State private listName: string = '';
+  @State private listMembers: string[] = [];
   @State private showLatest: boolean = false;
   @State private historyStatus: string = 'idle';
   @State private moreLocal: boolean = false;
@@ -213,6 +292,8 @@ struct Index {
   @State private groupInfoFailed: boolean = false;
   @State private openingLocal: boolean = false;
   private triedResume: boolean = false;
+  private askedForFavorites: boolean = false;
+  private askedForCalls: boolean = false;
   private readonly tabsMaterial: PhoneTabMaterial = new PhoneTabMaterial();
   private chatListMounted: boolean = false;
   private firstVisibleMessage: number = 0;
@@ -223,6 +304,7 @@ struct Index {
   private timer: number = -1;
   private lastSentChat: string = '';
   private lastSentDraft: string = '';
+  private lastSentPhoto: string = '';
   private readonly drafts: Map<string, string> = new Map();
   private readonly scroller: Scroller = new Scroller();
   private readonly messageSource: ChatMessages = new ChatMessages();
@@ -257,6 +339,10 @@ struct Index {
   }
 
   onBackPress(): boolean {
+    if (this.panel.length > 0) {
+      this.closePanel();
+      return true;
+    }
     if (this.receiptInfo !== null) {
       this.receiptInfo = null;
       return true;
@@ -266,6 +352,11 @@ struct Index {
       return true;
     }
     if (this.selected.length === 0) {
+      if (this.tab === 3 && this.showArchived) {
+        this.showArchived = false;
+        this.search = '';
+        return true;
+      }
       return false;
     }
     this.closeChat();
@@ -324,27 +415,72 @@ struct Index {
       if (!snapshot.sendFailed && this.drafts.get(this.lastSentChat) === this.lastSentDraft) {
         this.drafts.delete(this.lastSentChat);
       }
+      if (!snapshot.sendFailed && this.lastSentPhoto.length > 0 && this.lastSentPhoto === this.photoPath) {
+        this.clearPhoto();
+      }
+      this.lastSentPhoto = '';
       this.lastSentChat = '';
       this.lastSentDraft = '';
     }
     this.sending = snapshot.sending;
     if (this.status === 'unlinked') {
-      this.tab = 0;
+      this.tab = 3;
+      this.panel = '';
+      this.clearPhoto();
+      this.category = 0;
+      this.listFilter = '';
+      this.askedForFavorites = false;
+      this.askedForCalls = false;
       this.selected = '';
       this.showingInfo = false;
       this.avatarRequested.clear();
       this.draft = '';
       this.drafts.clear();
     }
-    this.chats = snapshot.chats.map((chat: RecentChat): ChatRow => ({
-      id: chat.id,
-      title: chat.id === this.accountPhone || chat.id === this.accountLid
-        ? (this.accountName.length > 0 ? this.accountName + '（你）' : '给自己发消息')
-        : chat.title || this.chatTitle(chat.id),
-      preview: chat.preview || '历史消息尚未同步',
-      timestamp: chat.timestamp,
-      archived: chat.archived > 0
-    }));
+    // Keep metadata-only conversations in the native archive for history backfill.
+    this.chats = snapshot.chats
+      .filter((chat: RecentChat): boolean => chat.preview.length > 0)
+      .map((chat: RecentChat): ChatRow => this.chatRow(chat));
+    this.calls = snapshot.shell.calls;
+    this.favorites = snapshot.shell.favorites;
+    this.lists = snapshot.shell.lists;
+    this.statuses = snapshot.shell.statuses.filter((entry: StatusEntry): boolean =>
+      entry.timestamp > Date.now() / 1000 - 86400);
+    this.channels = snapshot.shell.channels;
+    this.communities = snapshot.shell.communities;
+    this.contacts = snapshot.shell.contacts;
+    this.channelsState = snapshot.shell.channelsState;
+    this.communitiesState = snapshot.shell.communitiesState;
+    if (this.panel === 'profile-edit' && this.profileSaveState === 'loading') {
+      this.profileSaveState = snapshot.shell.profileSaveState;
+      if (this.profileSaveState === 'ready') {
+        this.panel = '';
+      }
+    }
+    if (this.panel === 'community-new' && this.communityCreateState === 'loading') {
+      this.communityCreateState = snapshot.shell.communityCreateState;
+      if (this.communityCreateState === 'ready') {
+        this.panel = '';
+      }
+    }
+    if (this.panel === 'compose' && this.composeState === 'loading') {
+      this.composeState = snapshot.shell.composeState;
+      if (this.composeState === 'ready') {
+        const chat = snapshot.chats.find((entry: RecentChat): boolean => entry.id === snapshot.shell.composeChat);
+        if (chat !== undefined) {
+          this.panel = '';
+          this.openChat(this.chatRow(chat));
+        } else {
+          this.composeState = 'failed';
+        }
+      }
+    }
+    if (cameOnline) {
+      this.loadActiveTab(false);
+      if (this.category === 2) {
+        this.loadFavorites();
+      }
+    }
     if (this.selected.length > 0) {
       this.title = this.chats.find((item: ChatRow): boolean => item.id === this.selected)?.title ?? this.title;
     }
@@ -357,6 +493,168 @@ struct Index {
         this.loadHistory(false);
       }
     }
+  }
+
+  private chatRow(chat: RecentChat): ChatRow {
+    const own = chat.id === this.accountPhone || chat.id === this.accountLid;
+    return {
+      id: chat.id,
+      title: own ? (this.accountName ? this.accountName + '（你）' : '给自己发消息')
+        : chat.title || this.chatTitle(chat.id),
+      preview: chat.preview,
+      timestamp: chat.timestamp,
+      archived: chat.archived > 0,
+      unread: chat.unread
+    };
+  }
+
+  private loadActiveTab(force: boolean, index: number = this.tab): void {
+    if (this.status !== 'online') {
+      return;
+    }
+    if (index === 0 && (force || this.channelsState === 'idle')) {
+      native.shellAction('channels', '');
+    }
+    if (index === 1 && (force || !this.askedForCalls) && native.shellAction('calls', '')) {
+      this.askedForCalls = true;
+    }
+    if (index === 2 && (force || this.communitiesState === 'idle')) {
+      native.shellAction('communities', '');
+    }
+  }
+
+  private loadFavorites(): void {
+    if (this.status === 'online' && !this.askedForFavorites && native.shellAction('favorites', '')) {
+      this.askedForFavorites = true;
+    }
+  }
+
+  private closePanel(): void {
+    if (this.panel === 'compose' && this.photoChat.length === 0) {
+      this.clearPhoto();
+    }
+    this.panel = '';
+  }
+
+  private clearPhoto(): void {
+    const path = this.photoPath;
+    this.photoPath = '';
+    this.photoChat = '';
+    if (path.length > 0) {
+      void fileIo.unlink(path).catch(() => {});
+    }
+  }
+
+  private async takePhoto(): Promise<void> {
+    const context = this.getUIContext().getHostContext() as common.UIAbilityContext;
+    const path = context.cacheDir + '/camera-' + Date.now().toString() + '.jpg';
+    let keep = false;
+    try {
+      const file = await fileIo.open(path, fileIo.OpenMode.WRITE_ONLY | fileIo.OpenMode.CREATE);
+      await fileIo.close(file);
+      const profile = new cameraPicker.PickerProfile();
+      profile.cameraPosition = camera.CameraPosition.CAMERA_POSITION_BACK;
+      profile.saveUri = fileUri.getUriFromPath(path);
+      const result = await cameraPicker.pick(context, [cameraPicker.PickerMediaType.PHOTO], profile);
+      if (result.resultCode === 0 && (await fileIo.stat(path)).size > 0) {
+        keep = true;
+        this.clearPhoto();
+        this.photoPath = path;
+        this.beginCompose();
+      }
+    } catch (_) {
+      this.cameraError = '无法打开相机，请重试。';
+      this.panel = 'camera';
+    } finally {
+      if (!keep) {
+        void fileIo.unlink(path).catch(() => {});
+      }
+    }
+  }
+
+  private beginCompose(): void {
+    this.composeNumber = '';
+    this.composeSearch = '';
+    this.composeState = 'idle';
+    this.panel = 'compose';
+    native.shellAction('contacts', '');
+  }
+
+  private findContact(number: string): void {
+    if (this.composeState === 'loading') {
+      return;
+    }
+    const digits = number.replace(/[+ ()-]/g, '');
+    if (!/^[0-9]{7,15}$/.test(digits)) {
+      this.composeState = 'invalid';
+      return;
+    }
+    this.composeState = native.shellAction('compose', digits) ? 'loading' : 'failed';
+  }
+
+  private startLists(name: string = ''): void {
+    this.listName = name;
+    const found = this.lists.find((list: ChatList): boolean => list.name === name);
+    this.listMembers = found === undefined ? [] : [...found.chats];
+    this.panel = 'lists';
+  }
+
+  private chooseListMember(id: string): void {
+    this.listMembers = this.listMembers.includes(id) ? this.listMembers.filter((item: string) => item !== id)
+      : [...this.listMembers, id];
+  }
+
+  private saveChatList(): void {
+    const name = this.listName.trim();
+    if (name.length === 0 || this.listMembers.length === 0) {
+      return;
+    }
+    const list: ChatList = { name: name, chats: this.listMembers };
+    if (native.shellAction('list-save', JSON.stringify(list))) {
+      this.panel = '';
+      this.tab = 3;
+      this.category = 4;
+      this.listFilter = name;
+      this.showArchived = false;
+      this.search = '';
+    }
+  }
+
+  private pickCategory(category: number, list: string = ''): void {
+    this.category = category;
+    this.listFilter = list;
+    if (category === 2) {
+      this.loadFavorites();
+    }
+  }
+
+  private matchingCalls(): CallEntry[] {
+    return this.calls.filter((call: CallEntry): boolean =>
+      (!this.missedOnly || call.direction === 'missed') &&
+      (!this.favoriteCallsOnly || this.favorites.includes(call.chat)));
+  }
+
+  private startCommunity(): void {
+    this.communityName = '';
+    this.communityCreateState = 'idle';
+    this.panel = 'community-new';
+  }
+
+  private createCommunity(): void {
+    if (this.communityCreateState !== 'loading' &&
+      native.shellAction('community-create', this.communityName.trim())) {
+      this.communityCreateState = 'loading';
+    }
+  }
+
+  private callTitle(id: string): string {
+    return this.chats.find((chat: ChatRow): boolean => chat.id === id)?.title
+      || this.contacts.find((contact: DirectoryEntry): boolean => contact.id === id)?.title || this.chatTitle(id);
+  }
+
+  private callKind(call: CallEntry): string {
+    return (call.direction === 'outgoing' ? '呼出' : call.direction === 'missed' ? '未接' : '来电') +
+      (call.video ? ' · 视频' : ' · 语音');
   }
 
   private chatTitle(id: string): string {
@@ -428,6 +726,10 @@ struct Index {
   }
 
   private openChat(chat: ChatRow): void {
+    if (this.photoPath.length > 0 && this.photoChat.length === 0) {
+      this.photoChat = chat.id;
+    }
+    this.getUIContext().getFocusController().clearFocus();
     this.chatListMounted = false;
     this.firstVisibleMessage = 0;
     this.gestureTowardHistory = false;
@@ -488,18 +790,62 @@ struct Index {
     native.loadChat('', false);
   }
 
-  private send(): void {
-    if (this.sending) {
+  private async send(): Promise<void> {
+    if (this.sending || this.preparingPhoto) {
       return;
     }
-    if (!native.send(this.selected, this.draft)) {
+    const chat = this.selected;
+    const text = this.draft;
+    const path = chat === this.photoChat ? this.photoPath : '';
+    let queued = false;
+    if (path.length > 0) {
+      this.preparingPhoto = true;
+      try {
+        const bytes = await this.encodePhoto(path);
+        if (this.selected === chat && this.photoPath === path) {
+          queued = native.sendPhoto(chat, text, bytes);
+        }
+      } catch (_) {
+        this.feedback = '无法读取这张照片。';
+        return;
+      } finally {
+        this.preparingPhoto = false;
+      }
+    } else {
+      queued = native.send(chat, text);
+    }
+    if (!queued) {
       this.feedback = '当前无法发送，请检查连接。';
       return;
     }
-    this.lastSentChat = this.selected;
-    this.lastSentDraft = this.draft;
+    this.lastSentChat = chat;
+    this.lastSentDraft = text;
+    this.lastSentPhoto = path;
     this.feedback = '';
     this.sending = true;
+  }
+
+  private async encodePhoto(path: string): Promise<Uint8Array> {
+    const file = await fileIo.open(path, fileIo.OpenMode.READ_ONLY);
+    const source = image.createImageSource(file.fd);
+    const packer = image.createImagePacker();
+    try {
+      const info = await source.getImageInfo();
+      const scale = Math.min(1, 1600 / Math.max(info.size.width, info.size.height));
+      const pixels = await source.createPixelMap({ desiredSize: {
+        width: Math.max(1, Math.round(info.size.width * scale)),
+        height: Math.max(1, Math.round(info.size.height * scale))
+      } });
+      try {
+        return new Uint8Array(await packer.packing(pixels, { format: 'image/jpeg', quality: 88 }));
+      } finally {
+        await pixels.release();
+      }
+    } finally {
+      await packer.release();
+      await source.release();
+      await fileIo.close(file);
+    }
   }
 
   private connectionLabel(): string {
@@ -527,13 +873,17 @@ struct Index {
     return this.localReady || this.status === 'online';
   }
 
-  private matchingChats(groupsOnly: boolean): ChatRow[] {
+  private matchingChats(): ChatRow[] {
     const term = this.search.trim().toLowerCase();
+    const custom = this.lists.find((list: ChatList): boolean => list.name === this.listFilter);
     return this.chats.filter((chat: ChatRow): boolean =>
-      (!groupsOnly || chat.id.endsWith('@g.us')) &&
-      chat.archived === (!groupsOnly && this.showArchived) &&
-      (term.length === 0 || chat.title.toLowerCase().includes(term) ||
-        chat.preview.toLowerCase().includes(term)));
+      chat.archived === this.showArchived &&
+      (this.showArchived || this.category === 0 ||
+        (this.category === 1 && chat.unread > 0) ||
+        (this.category === 2 && this.favorites.includes(chat.id)) ||
+        (this.category === 3 && chat.id.endsWith('@g.us')) ||
+        (this.category === 4 && (custom?.chats.includes(chat.id) ?? false))) &&
+      (term.length === 0 || chat.title.toLowerCase().includes(term) || chat.preview.toLowerCase().includes(term)));
   }
 
   private scrollToLatest(): void {
@@ -689,12 +1039,56 @@ struct Index {
   }
 
   @Builder
-  private conversationList(groupsOnly: boolean) {
+  private iconButton(icon: Resource, label: string, action: () => void, primary: boolean = false) {
+    Button({ type: ButtonType.Circle }) {
+      SymbolGlyph(icon).fontSize(21).fontColor([primary ? WHITE : INK]);
+    }.width(40).height(40).backgroundColor(primary ? INK : PAPER)
+      .accessibilityText(label).onClick(action);
+  }
+
+  @Builder
+  private chip(label: string, selected: boolean, action: () => void) {
+    Button(label, { type: ButtonType.Capsule }).height(34).fontSize(13)
+      .fontWeight(selected ? FontWeight.Bold : FontWeight.Medium)
+      .padding({ left: 14, right: 14 }).fontColor(selected ? INK : MUTED)
+      .backgroundColor(selected ? MINT : PAPER).onClick(action);
+  }
+
+  @Builder
+  private archivedRow() {
+    Row({ space: 12 }) {
+      SymbolGlyph($r('sys.symbol.archivebox')).fontSize(20).fontColor([MUTED]);
+      Text('已归档').fontSize(16).fontColor(INK).fontWeight(FontWeight.Medium).layoutWeight(1);
+      Text(this.chats.filter((chat: ChatRow): boolean => chat.archived).length.toString())
+        .fontSize(13).fontColor(MUTED);
+      SymbolGlyph($r('sys.symbol.chevron_right')).fontSize(14).fontColor([MUTED]);
+    }.width('100%').height(48).padding({ left: 14, right: 12 })
+      .onClick(() => {
+        this.showArchived = true;
+        this.search = '';
+      });
+  }
+
+  @Builder
+  private conversationList() {
     Column() {
       Column({ space: 12 }) {
-        Row({ space: 12 }) {
-          Text(groupsOnly ? '群组' : '会话')
-            .layoutWeight(1).fontSize(31).fontWeight(FontWeight.Bold).fontColor(INK);
+        Row({ space: 10 }) {
+          if (this.showArchived) {
+            this.iconButton($r('sys.symbol.chevron_left'), '返回全部会话', () => {
+              this.showArchived = false;
+              this.search = '';
+            });
+          } else {
+            this.iconButton($r('sys.symbol.more'), '会话菜单', () => { this.panel = 'chat-menu'; });
+            Blank();
+            this.iconButton($r('sys.symbol.camera'), '相机', () => { void this.takePhoto(); });
+            this.iconButton($r('sys.symbol.plus'), '新对话', () => this.beginCompose(), true);
+          }
+        }.width('100%');
+        Row() {
+          Text(this.showArchived ? '已归档' : '会话').layoutWeight(1)
+            .fontSize(32).fontWeight(FontWeight.Bold).fontColor(INK);
           if (this.status !== 'online' || this.historyBackfill > 0) {
             Text(this.status === 'online' ? '同步历史中' : this.connectionLabel()).fontSize(12).fontColor(MUTED);
           }
@@ -702,78 +1096,295 @@ struct Index {
         if (this.historyWriteFailed) {
           Text('最新会话暂未写入本机。').fontSize(13).fontColor('#855324');
         }
-        if (!groupsOnly && (this.showArchived || this.chats.some((chat: ChatRow): boolean => chat.archived))) {
-          Row({ space: 8 }) {
-            Button(this.showArchived ? '返回全部会话' : '已归档')
-              .fontSize(13).height(34).backgroundColor(PAPER).fontColor(INK)
-              .onClick(() => {
-                this.showArchived = !this.showArchived;
-                this.search = '';
-              });
-          }.width('100%');
-        }
-        Row({ space: 9 }) {
+        Row({ space: 8 }) {
           SymbolGlyph($r('sys.symbol.magnifyingglass')).fontSize(18).fontColor([MUTED]);
-          TextInput({ placeholder: groupsOnly ? '搜索群组' : '搜索会话', text: this.search })
-            .type(InputType.Normal).layoutWeight(1).height(44).fontSize(15)
+          TextInput({ placeholder: '搜索会话', text: this.search })
+            .type(InputType.Normal).layoutWeight(1).height(42).fontSize(15)
+            .padding({ left: 0, right: 10 })
             .fontColor(INK).placeholderColor(MUTED).backgroundColor(Color.Transparent)
             .onChange((value: string) => this.search = value);
-        }.width('100%').padding({ left: 13, right: 6 })
-          .backgroundColor(PAPER).borderRadius(13);
-      }.alignItems(HorizontalAlign.Start).width('100%').padding({ left: 18, right: 18, top: 14, bottom: 12 });
-
-      if (this.matchingChats(groupsOnly).length === 0) {
-        Column({ space: 8 }) {
-          Text(this.search.trim().length > 0 ? '没有匹配的会话' : (groupsOnly ? '暂无群组' : '暂无会话'))
-            .fontSize(18).fontWeight(FontWeight.Bold).fontColor(INK);
-          if (!groupsOnly && this.search.trim().length === 0) {
-            Text('近期会话和新消息将在同步后显示。').fontSize(14).fontColor(MUTED);
-          }
-        }.layoutWeight(1).width('100%').justifyContent(FlexAlign.Center);
-      } else {
-        List() {
-          ForEach(this.matchingChats(groupsOnly), (chat: ChatRow) => {
-            ListItem() {
-              Row({ space: 12 }) {
-                this.avatar(chat.title, 48, chat.id);
-                Column({ space: 5 }) {
-                  Row({ space: 8 }) {
-                    Text(chat.title).layoutWeight(1).fontSize(16).fontWeight(FontWeight.Bold)
-                      .fontColor(INK).maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis });
-                    Text(conversationTime(chat.timestamp)).fontSize(12).fontColor(MUTED);
-                  }.width('100%');
-                  Text(chat.preview).fontSize(14).fontColor(MUTED).maxLines(2)
-                    .textOverflow({ overflow: TextOverflow.Ellipsis });
-                }.alignItems(HorizontalAlign.Start).layoutWeight(1);
-              }.width('100%').constraintSize({ minHeight: 68 })
-                .padding({ top: 10, bottom: 10, left: 12, right: 12 })
-                .backgroundColor(WHITE).onClick(() => this.openChat(chat));
+        }.width('100%').height(44).padding({ left: 14 }).backgroundColor(PAPER).borderRadius(22);
+        if (!this.showArchived) {
+          Scroll() {
+            Row({ space: 7 }) {
+              this.chip('全部', this.category === 0, () => this.pickCategory(0));
+              this.chip('未读', this.category === 1, () => this.pickCategory(1));
+              this.chip('收藏', this.category === 2, () => this.pickCategory(2));
+              this.chip('群组', this.category === 3, () => this.pickCategory(3));
+              ForEach(this.lists, (list: ChatList) => {
+                this.chip(list.name, this.category === 4 && this.listFilter === list.name,
+                  () => this.pickCategory(4, list.name));
+              }, (list: ChatList): string => list.name);
+              this.chip('＋', false, () => this.startLists());
             }
-          }, (chat: ChatRow): string => JSON.stringify([chat.id, chat.title, chat.timestamp, chat.preview]));
-        }.layoutWeight(1).width('100%').padding({ left: 8, right: 8 })
-          .contentEndOffset(deviceInfo.sdkApiVersion >= FLOATING_TABS_API ? 80 : 0)
-          .divider({ strokeWidth: 1, color: LINE, startMargin: 66, endMargin: 12 })
-          .scrollBar(BarState.Off);
-      }
+          }.width('100%').scrollable(ScrollDirection.Horizontal).scrollBar(BarState.Off);
+        }
+      }.alignItems(HorizontalAlign.Start).width('100%').padding({ left: 17, right: 17, top: 10, bottom: 8 });
+
+      List() {
+        if (!this.showArchived && this.category === 0 && this.search.length === 0 &&
+          this.chats.some((chat: ChatRow): boolean => chat.archived)) {
+          ListItem() { this.archivedRow(); }
+        }
+        ForEach(this.matchingChats(), (chat: ChatRow) => {
+          ListItem() {
+            Row({ space: 12 }) {
+              this.avatar(chat.title, 48, chat.id);
+              Column({ space: 4 }) {
+                Row({ space: 8 }) {
+                  Text(chat.title).layoutWeight(1).fontSize(16).fontWeight(FontWeight.Bold)
+                    .fontColor(INK).maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis });
+                  Text(conversationTime(chat.timestamp)).fontSize(12).fontColor(MUTED);
+                }.width('100%');
+                Row({ space: 8 }) {
+                  Text(chat.preview).fontSize(14).fontColor(MUTED).layoutWeight(1).maxLines(2)
+                    .textOverflow({ overflow: TextOverflow.Ellipsis });
+                  if (chat.unread > 0) {
+                    Text(chat.unread.toString()).fontSize(11).fontColor(WHITE).fontWeight(FontWeight.Bold)
+                      .height(20).constraintSize({ minWidth: 20 }).padding({ left: 5, right: 5 })
+                      .textAlign(TextAlign.Center).backgroundColor(INK).borderRadius(10);
+                  }
+                }.width('100%');
+              }.alignItems(HorizontalAlign.Start).layoutWeight(1);
+            }.width('100%').constraintSize({ minHeight: 68 })
+              .padding({ top: 10, bottom: 10, left: 10, right: 10 })
+              .backgroundColor(WHITE).onClick(() => this.openChat(chat));
+          }
+        }, (chat: ChatRow): string => JSON.stringify([chat.id, chat.title, chat.timestamp, chat.preview, chat.unread]));
+        if (this.matchingChats().length === 0) {
+          ListItem() {
+            Text(this.search.trim().length > 0 ? '没有匹配的会话' :
+              this.category === 1 ? '没有未读会话' : this.category === 2 ? '没有收藏会话' : '暂无会话')
+              .width('100%').textAlign(TextAlign.Center).fontSize(15).fontColor(MUTED).padding(26);
+          }
+        }
+      }.layoutWeight(1).width('100%').padding({ left: 8, right: 8 })
+        .contentEndOffset(deviceInfo.sdkApiVersion >= FLOATING_TABS_API ? 80 : 0)
+        .divider({ strokeWidth: 1, color: LINE, startMargin: 66, endMargin: 12 })
+        .scrollBar(BarState.Off);
     }.width('100%').height('100%').backgroundColor(WHITE);
   }
 
   @Builder
+  private sectionTitle(title: string) {
+    Text(title).fontSize(20).fontWeight(FontWeight.Bold).fontColor(INK)
+      .width('100%').padding({ top: 8, bottom: 2 });
+  }
+
+  @Builder
+  private menuRow(icon: Resource, title: string, action: () => void) {
+    Row({ space: 12 }) {
+      SymbolGlyph(icon).fontSize(21).fontColor([INK]);
+      Text(title).fontSize(16).fontColor(INK).layoutWeight(1);
+      SymbolGlyph($r('sys.symbol.chevron_right')).fontSize(13).fontColor([MUTED]);
+    }.width('100%').constraintSize({ minHeight: 54 }).padding({ left: 14, right: 14 }).onClick(action);
+  }
+
+  @Builder
+  private directoryState(state: string, empty: string, retry: () => void) {
+    if (state === 'loading') {
+      LoadingProgress().width(24).height(24).color(INK).accessibilityText('正在同步');
+    } else {
+      Text(state === 'failed' ? '暂时无法加载' : state === 'idle' ? '连接后同步' : empty)
+        .fontSize(15).fontColor(MUTED).width('100%');
+      if (state === 'failed') {
+        this.chip('重试', false, retry);
+      }
+    }
+  }
+
+  @Builder
+  private updatesPage() {
+    Scroll() {
+      Column({ space: 13 }) {
+        Row() {
+          this.iconButton($r('sys.symbol.more'), '动态菜单', () => { this.panel = 'updates-menu'; });
+          Blank();
+        }.width('100%');
+        Text('动态').fontSize(32).fontWeight(FontWeight.Bold).fontColor(INK);
+        this.sectionTitle('状态');
+        Row({ space: 12 }) {
+          this.avatar(this.accountName || 'WA', 48, this.accountPhone || this.accountLid);
+          Column({ space: 4 }) {
+            Text('我的状态').fontSize(16).fontWeight(FontWeight.Medium).fontColor(INK);
+            Text('状态发布暂未接通').fontSize(13).fontColor(MUTED);
+          }.alignItems(HorizontalAlign.Start).layoutWeight(1);
+        }.width('100%').padding(12).backgroundColor(PAPER).borderRadius(17);
+        ForEach(this.statuses, (status: StatusEntry) => {
+          Row({ space: 12 }) {
+            this.avatar(status.sender || this.callTitle(status.author), 42, status.author);
+            Column({ space: 5 }) {
+              Text(status.sender || this.callTitle(status.author)).fontSize(16).fontColor(INK);
+              Text(conversationTime(status.timestamp)).fontSize(13).fontColor(MUTED);
+            }.alignItems(HorizontalAlign.Start).layoutWeight(1);
+          }.width('100%').padding(8).onClick(() => {
+            this.selectedStatus = status;
+            this.panel = 'status';
+          });
+        }, (status: StatusEntry): string => status.author + status.id);
+        this.sectionTitle('频道');
+        if (this.channels.length === 0) {
+          this.directoryState(this.channelsState, '尚未关注频道', () => this.loadActiveTab(true, 0));
+        }
+        ForEach(this.channels, (channel: DirectoryEntry) => {
+          Column({ space: 5 }) {
+            Text(channel.title).fontSize(16).fontWeight(FontWeight.Medium).fontColor(INK);
+            if (channel.subtitle.length > 0) {
+              Text(channel.subtitle).fontSize(13).fontColor(MUTED).maxLines(2)
+                .textOverflow({ overflow: TextOverflow.Ellipsis });
+            }
+          }.alignItems(HorizontalAlign.Start).width('100%').padding(12).backgroundColor(PAPER).borderRadius(16);
+        }, (channel: DirectoryEntry): string => channel.id);
+      }.alignItems(HorizontalAlign.Start).width('100%')
+        .padding({ left: 17, right: 17, top: 10, bottom: 95 });
+    }.width('100%').height('100%').scrollBar(BarState.Off).backgroundColor(WHITE);
+  }
+
+  @Builder
+  private callsPage() {
+    Column({ space: 12 }) {
+      Column({ space: 12 }) {
+        Row() {
+          this.iconButton($r('sys.symbol.more'), '通话菜单', () => { this.panel = 'calls-menu'; });
+          Blank();
+        }.width('100%');
+        Text('通话').fontSize(32).fontWeight(FontWeight.Bold).fontColor(INK);
+        Row({ space: 8 }) {
+          this.chip('全部', !this.missedOnly && !this.favoriteCallsOnly, () => {
+            this.missedOnly = false;
+            this.favoriteCallsOnly = false;
+          });
+          this.chip('未接', this.missedOnly, () => {
+            this.missedOnly = true;
+            this.favoriteCallsOnly = false;
+          });
+          this.chip('收藏', this.favoriteCallsOnly, () => {
+            this.missedOnly = false;
+            this.favoriteCallsOnly = true;
+            this.loadFavorites();
+          });
+        }.width('100%');
+        this.sectionTitle('最近通话');
+      }.alignItems(HorizontalAlign.Start).width('100%').padding({ left: 17, right: 17, top: 10 });
+      List() {
+        ForEach(this.matchingCalls(),
+          (call: CallEntry) => {
+            ListItem() {
+              Row({ space: 12 }) {
+                this.avatar(this.callTitle(call.chat), 42, call.chat);
+                Column({ space: 5 }) {
+                  Text(this.callTitle(call.chat)).fontSize(16).fontWeight(FontWeight.Medium)
+                    .fontColor(call.direction === 'missed' ? '#9F4039' : INK)
+                    .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis });
+                  Text(this.callKind(call)).fontSize(13).fontColor(MUTED);
+                }.alignItems(HorizontalAlign.Start).layoutWeight(1);
+                Text(conversationTime(call.timestamp)).fontSize(12).fontColor(MUTED);
+                SymbolGlyph($r('sys.symbol.info_circle')).fontSize(21).fontColor([INK]);
+              }.width('100%').padding({ top: 10, bottom: 10, left: 10, right: 10 })
+                .onClick(() => {
+                  this.selectedCall = call;
+                  this.panel = 'call';
+                });
+            }
+          }, (call: CallEntry): string => JSON.stringify([call.id, call.direction, call.duration]));
+        if (this.matchingCalls().length === 0) {
+          ListItem() {
+            Text(this.missedOnly ? '暂无未接记录' : this.favoriteCallsOnly ? '暂无收藏联系人的通话记录' : '暂无已同步的通话记录')
+              .fontSize(15).fontColor(MUTED).width('100%').textAlign(TextAlign.Center).padding(25);
+          }
+        }
+      }.layoutWeight(1).width('100%').padding({ left: 8, right: 8 })
+        .contentEndOffset(deviceInfo.sdkApiVersion >= FLOATING_TABS_API ? 80 : 0)
+        .divider({ strokeWidth: 1, color: LINE, startMargin: 62, endMargin: 12 }).scrollBar(BarState.Off);
+    }.width('100%').height('100%').backgroundColor(WHITE);
+  }
+
+  @Builder
+  private communitiesPage() {
+    Scroll() {
+      Column({ space: 16 }) {
+        Row() {
+          Blank();
+          this.iconButton($r('sys.symbol.plus'), '新建社群', () => this.startCommunity(), true);
+        }.width('100%');
+        Text('社群').fontSize(32).fontWeight(FontWeight.Bold).fontColor(INK);
+        if (this.communities.length === 0) {
+          Column({ space: 12 }) {
+            SymbolGlyph($r('sys.symbol.person_2')).fontSize(42).fontColor([INK])
+              .width(90).height(76).backgroundColor(AVATAR_BG).borderRadius(28);
+            this.directoryState(this.communitiesState, '你加入的社群会显示在这里', () => this.loadActiveTab(true, 2));
+          }.width('100%').alignItems(HorizontalAlign.Start).padding(20).backgroundColor(PAPER).borderRadius(22);
+        }
+        ForEach(this.communities, (community: DirectoryEntry) => {
+          Row({ space: 12 }) {
+            this.avatar(community.title, 48, community.id);
+            Column({ space: 5 }) {
+              Text(community.title).fontSize(17).fontWeight(FontWeight.Medium).fontColor(INK);
+              if (community.subtitle.length > 0) {
+                Text(community.subtitle).fontSize(13).fontColor(MUTED);
+              }
+            }.alignItems(HorizontalAlign.Start).layoutWeight(1);
+          }.width('100%').padding(12).backgroundColor(PAPER).borderRadius(18);
+        }, (community: DirectoryEntry): string => community.id);
+        if (this.communitiesState === 'ready' && this.communities.length === 0) {
+          Button('新建社群', { type: ButtonType.Capsule }).height(43).width('100%').backgroundColor(INK)
+            .onClick(() => this.startCommunity());
+        } else {
+          this.chip('刷新社群', false, () => this.loadActiveTab(true, 2));
+        }
+      }.alignItems(HorizontalAlign.Start).width('100%')
+        .padding({ left: 17, right: 17, top: 18, bottom: 95 });
+    }.width('100%').height('100%').scrollBar(BarState.Off).backgroundColor(WHITE);
+  }
+
+  @Builder
   private profile() {
-    Column({ space: 16 }) {
-      Text('我的').fontSize(29).fontWeight(FontWeight.Bold).fontColor(INK);
-      Row({ space: 13 }) {
-        this.avatar(this.accountName || 'WA', 58, this.accountPhone || this.accountLid);
-        Column({ space: 4 }) {
-          Text(this.accountName || 'WhatsApp 账号')
-            .fontSize(20).fontWeight(FontWeight.Bold).fontColor(INK)
+    Scroll() {
+      Column({ space: 18 }) {
+        Row({ space: 8 }) {
+          this.iconButton($r('sys.symbol.magnifyingglass'), '搜索设置', () => {
+            this.settingsQuery = '';
+            this.panel = 'settings-search';
+          });
+          Blank();
+          if (this.accountPhone.length > 0) {
+            this.iconButton($r('sys.symbol.qrcode'), '联系二维码', () => { this.panel = 'contact-qr'; });
+          }
+          this.iconButton($r('sys.symbol.square_and_pencil'), '编辑资料', () => {
+            this.profileName = this.accountName;
+            this.profileSaveState = 'idle';
+            this.panel = 'profile-edit';
+          });
+        }.width('100%');
+        Column({ space: 12 }) {
+          this.avatar(this.accountName || 'WA', 84, this.accountPhone || this.accountLid);
+          Text(this.accountName || 'WhatsApp 账号').fontSize(27).fontWeight(FontWeight.Bold).fontColor(INK)
             .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis });
           if (this.accountPhone.length > 0) {
             Text('+' + this.accountPhone.split('@')[0]).fontSize(14).fontColor(MUTED);
           }
-        }.alignItems(HorizontalAlign.Start).layoutWeight(1);
-      }.width('100%').padding(14).backgroundColor(WHITE)
-        .borderRadius(16).border({ width: 1, color: LINE });
+        }.width('100%').padding({ top: 6, bottom: 12 });
+        Column() {
+          this.menuRow($r('sys.symbol.archivebox'), '分类列表', () => this.startLists());
+          Divider().color(LINE).margin({ left: 47 });
+          this.menuRow($r('sys.symbol.message'), '已归档会话', () => {
+            this.showArchived = true;
+            this.search = '';
+            this.tab = 3;
+          });
+        }.width('100%').backgroundColor(WHITE).borderRadius(18);
+        Column() {
+          this.menuRow($r('sys.symbol.person'), '账号', () => { this.panel = 'account'; });
+          Divider().color(LINE).margin({ left: 47 });
+          this.menuRow($r('sys.symbol.link'), '设备关联', () => { this.panel = 'devices'; });
+        }.width('100%').backgroundColor(WHITE).borderRadius(18);
+      }.width('100%').padding({ left: 17, right: 17, top: 10, bottom: 95 });
+    }.width('100%').height('100%').scrollBar(BarState.Off).backgroundColor(PAPER);
+  }
+
+  @Builder
+  private deviceSettings() {
+    Column({ space: 14 }) {
       Row({ space: 12 }) {
         Column({ space: 4 }) {
           Text('设备关联').fontSize(17).fontWeight(FontWeight.Bold).fontColor(INK);
@@ -799,36 +1410,258 @@ struct Index {
       }
       Text('再次连接时会使用保存在本机的关联会话。')
         .fontSize(14).fontColor(MUTED);
-    }.alignItems(HorizontalAlign.Start).width('100%').height('100%').padding(17);
+    }.alignItems(HorizontalAlign.Start).width('100%').padding(18);
   }
 
   @Builder
   private tabLabel(label: string, icon: Resource, index: number) {
-    Column({ space: 4 }) {
-      SymbolGlyph(icon).fontSize(21).fontColor([this.tab === index ? INK : MUTED]);
-      Text(label).fontSize(12).fontWeight(this.tab === index ? FontWeight.Bold : FontWeight.Regular)
+    Column({ space: 2 }) {
+      if (index === 4 && (this.avatars.get(this.accountPhone || this.accountLid) ?? '').length > 0) {
+        this.avatar(this.accountName || 'WA', 21, this.accountPhone || this.accountLid);
+      } else {
+        SymbolGlyph(icon).fontSize(21).fontColor([this.tab === index ? INK : MUTED]);
+      }
+      Text(label).fontSize(11).fontWeight(this.tab === index ? FontWeight.Bold : FontWeight.Regular)
         .fontColor(this.tab === index ? INK : MUTED);
-
     }.width('100%').height('100%').justifyContent(FlexAlign.Center);
   }
 
   @Builder
   private homeTabs() {
     Tabs({ barPosition: BarPosition.End, index: this.tab }) {
-      TabContent() {
-        this.conversationList(false);
-      }.tabBar(this.tabLabel('会话', $r('sys.symbol.message'), 0));
-      TabContent() {
-        this.conversationList(true);
-      }.tabBar(this.tabLabel('群组', $r('sys.symbol.person_2'), 1));
-      TabContent() {
-        this.profile();
-      }.tabBar(this.tabLabel('我的', $r('sys.symbol.person'), 2));
+      TabContent() { this.updatesPage(); }
+        .tabBar(this.tabLabel('动态', $r('sys.symbol.clock'), 0))
+        .onWillShow(() => this.loadActiveTab(false, 0));
+      TabContent() { this.callsPage(); }
+        .tabBar(this.tabLabel('通话', $r('sys.symbol.phone'), 1))
+        .onWillShow(() => this.loadActiveTab(false, 1));
+      TabContent() { this.communitiesPage(); }
+        .tabBar(this.tabLabel('社群', $r('sys.symbol.person_2'), 2))
+        .onWillShow(() => this.loadActiveTab(false, 2));
+      TabContent() { this.conversationList(); }.tabBar(this.tabLabel('会话', $r('sys.symbol.message'), 3));
+      TabContent() { this.profile(); }.tabBar(this.tabLabel('我的', $r('sys.symbol.person'), 4));
     }.layoutWeight(1).width('100%').vertical(false).barHeight(59).attributeModifier(this.tabsMaterial)
       .onChange((index: number) => {
         this.tab = index;
-        this.search = '';
+        this.loadActiveTab(false, index);
       });
+  }
+
+  @Builder
+  private composePage() {
+    Column({ space: 13 }) {
+      if (this.photoPath.length > 0 && this.photoChat.length === 0) {
+        Image(fileUri.getUriFromPath(this.photoPath)).width('100%').height(160).objectFit(ImageFit.Contain)
+          .accessibilityText('待发送照片');
+        Text('选择照片接收人').fontSize(14).fontColor(MUTED);
+      }
+      Row({ space: 8 }) {
+        TextInput({ placeholder: '手机号（含国际区号）', text: this.composeNumber }).type(InputType.PhoneNumber)
+          .onChange((value: string) => { this.composeNumber = value; }).layoutWeight(1)
+          .height(43).backgroundColor(PAPER).borderRadius(22);
+        Button('查找', { type: ButtonType.Capsule }).height(40).backgroundColor(INK)
+          .enabled(this.status === 'online' && this.composeState !== 'loading' && this.composeNumber.trim().length > 0)
+          .onClick(() => this.findContact(this.composeNumber));
+      }.width('100%');
+      if (this.composeState !== 'idle' && this.composeState !== 'ready') {
+        Text(this.composeState === 'loading' ? '正在查找' : this.composeState === 'invalid' ? '请输入含国际区号的手机号'
+          : this.composeState === 'not_found' ? '这个号码未注册 WhatsApp' : '查找未完成，请检查连接后重试')
+          .fontSize(14).fontColor(MUTED);
+      }
+      TextInput({ placeholder: '搜索联系人和会话', text: this.composeSearch })
+        .onChange((value: string) => { this.composeSearch = value; })
+        .height(43).backgroundColor(PAPER).borderRadius(22);
+      if (this.accountPhone.length > 0 && this.composeSearch.length === 0) {
+        this.menuRow($r('sys.symbol.person'), '给自己发消息',
+          () => this.findContact(this.accountPhone.split('@')[0]));
+      }
+      ForEach(this.chats.filter((chat: ChatRow): boolean => chat.title.toLowerCase().includes(this.composeSearch.toLowerCase())),
+        (chat: ChatRow) => {
+          this.menuRow($r('sys.symbol.message'), chat.title, () => {
+            this.panel = '';
+            this.openChat(chat);
+          });
+        }, (chat: ChatRow): string => chat.id);
+      ForEach(this.contacts.filter((contact: DirectoryEntry): boolean =>
+        contact.title.toLowerCase().includes(this.composeSearch.toLowerCase()) &&
+        !this.chats.some((chat: ChatRow): boolean => chat.id === contact.id)),
+        (contact: DirectoryEntry) => {
+          this.menuRow($r('sys.symbol.person'), contact.title, () => this.findContact(contact.id.split('@')[0]));
+        }, (contact: DirectoryEntry): string => contact.id);
+    }.width('100%').padding(17).alignItems(HorizontalAlign.Start);
+  }
+
+  @Builder
+  private listsPage() {
+    Column({ space: 12 }) {
+      if (this.lists.length > 0) {
+        Scroll() {
+          Row({ space: 7 }) {
+            ForEach(this.lists, (list: ChatList) => {
+              this.chip(list.name, this.listName === list.name, () => this.startLists(list.name));
+            }, (list: ChatList): string => list.name);
+            this.chip('新分类', false, () => this.startLists());
+          }
+        }.width('100%').scrollable(ScrollDirection.Horizontal).scrollBar(BarState.Off);
+      }
+      TextInput({ placeholder: '分类名称', text: this.listName }).maxLength(32)
+        .backgroundColor(PAPER).borderRadius(22)
+        .onChange((value: string) => { this.listName = value; });
+      Button('保存分类', { type: ButtonType.Capsule }).height(41).backgroundColor(INK)
+        .enabled(this.listName.trim().length > 0 && this.listMembers.length > 0)
+        .onClick(() => this.saveChatList());
+      if (this.lists.some((list: ChatList): boolean => list.name === this.listName)) {
+        this.chip('移除本机分类', false, () => {
+          if (native.shellAction('list-remove', this.listName)) {
+            this.startLists();
+            this.pickCategory(0);
+          }
+        });
+      }
+      this.sectionTitle('选择会话');
+      ForEach(this.chats, (chat: ChatRow) => {
+        Row({ space: 12 }) {
+          this.avatar(chat.title, 36, chat.id);
+          Text(chat.title).fontSize(15).fontColor(INK).layoutWeight(1);
+          Checkbox({ name: chat.id }).select(this.listMembers.includes(chat.id))
+            .onChange(() => this.chooseListMember(chat.id));
+        }.width('100%').constraintSize({ minHeight: 48 });
+      }, (chat: ChatRow): string => chat.id);
+    }.width('100%').padding(17).alignItems(HorizontalAlign.Start);
+  }
+
+  private panelTitle(): string {
+    switch (this.panel) {
+      case 'compose': return '新对话';
+      case 'community-new': return '新建社群';
+      case 'lists': return '分类列表';
+      case 'devices': return '设备关联';
+      case 'account': return '账号';
+      case 'settings-search': return '搜索设置';
+      case 'contact-qr': return '联系二维码';
+      case 'profile-edit': return '编辑资料';
+      case 'camera': return '相机';
+      case 'call': return '通话信息';
+      case 'status': return '状态';
+      case 'chat-menu': return '会话菜单';
+      case 'calls-menu': return '通话菜单';
+      default: return '动态菜单';
+    }
+  }
+
+  @Builder
+  private shellPanel() {
+    Column() {
+      Row({ space: 11 }) {
+        this.iconButton($r('sys.symbol.chevron_left'), '返回', () => this.closePanel());
+        Text(this.panelTitle()).fontSize(20).fontWeight(FontWeight.Bold).fontColor(INK);
+      }.width('100%').padding({ left: 14, right: 14, top: 10, bottom: 10 });
+      Scroll() {
+        if (this.panel === 'compose') {
+          this.composePage();
+        } else if (this.panel === 'lists') {
+          this.listsPage();
+        } else if (this.panel === 'community-new') {
+          Column({ space: 14 }) {
+            TextInput({ placeholder: '社群名称', text: this.communityName })
+              .height(43).backgroundColor(PAPER).borderRadius(22).maxLength(100)
+              .onChange((value: string) => { this.communityName = value; });
+            Button(this.communityCreateState === 'loading' ? '正在创建' : '创建社群', { type: ButtonType.Capsule })
+              .height(43).backgroundColor(INK).width('100%')
+              .enabled(this.status === 'online' && this.communityName.trim().length > 0 &&
+                this.communityCreateState !== 'loading')
+              .onClick(() => this.createCommunity());
+            if (this.communityCreateState === 'failed') {
+              Text('尚未确认创建成功，请返回刷新社群列表。').fontSize(14).fontColor(MUTED);
+            }
+          }.width('100%').padding(17);
+        } else if (this.panel === 'devices') {
+          this.deviceSettings();
+        } else if (this.panel === 'chat-menu') {
+          Column() {
+            this.menuRow($r('sys.symbol.archivebox'), '已归档会话', () => {
+              this.panel = '';
+              this.showArchived = true;
+              this.search = '';
+            });
+            this.menuRow($r('sys.symbol.plus'), '管理分类', () => this.startLists());
+          }.width('100%').padding(17);
+        } else if (this.panel === 'calls-menu') {
+          Column({ space: 12 }) {
+            this.chip('同步通话记录', false, () => { this.loadActiveTab(true, 1); this.panel = ''; });
+            Text('拨号、预约和实时通话暂未接通。').fontSize(14).fontColor(MUTED);
+          }.width('100%').padding(17).alignItems(HorizontalAlign.Start);
+        } else if (this.panel === 'updates-menu') {
+          this.menuRow($r('sys.symbol.clock'), '刷新关注的频道', () => { this.loadActiveTab(true, 0); this.panel = ''; });
+        } else if (this.panel === 'settings-search') {
+          Column({ space: 10 }) {
+            TextInput({ placeholder: '搜索设置', text: this.settingsQuery }).height(43)
+              .backgroundColor(PAPER).borderRadius(22).onChange((value: string) => { this.settingsQuery = value; });
+            if ('分类列表'.includes(this.settingsQuery.trim())) {
+              this.menuRow($r('sys.symbol.archivebox'), '分类列表', () => this.startLists());
+            }
+            if ('设备关联'.includes(this.settingsQuery.trim())) {
+              this.menuRow($r('sys.symbol.link'), '设备关联', () => { this.panel = 'devices'; });
+            }
+            if ('账号'.includes(this.settingsQuery.trim())) {
+              this.menuRow($r('sys.symbol.person'), '账号', () => { this.panel = 'account'; });
+            }
+          }.width('100%').padding(17);
+        } else if (this.panel === 'contact-qr') {
+          Column({ space: 15 }) {
+            Text(this.accountName || 'WhatsApp 账号').fontSize(21).fontWeight(FontWeight.Bold).fontColor(INK);
+            QRCode('https://wa.me/' + this.accountPhone.split('@')[0]).width(210).height(210)
+              .color(INK).backgroundColor(WHITE);
+          }.width('100%').padding(22);
+        } else if (this.panel === 'profile-edit') {
+          Column({ space: 14 }) {
+            TextInput({ placeholder: '显示姓名', text: this.profileName }).maxLength(25).height(43)
+              .backgroundColor(PAPER).borderRadius(22).onChange((value: string) => { this.profileName = value; });
+            Button(this.profileSaveState === 'loading' ? '正在保存' : '保存姓名', { type: ButtonType.Capsule })
+              .height(43).width('100%').backgroundColor(INK)
+              .enabled(this.status === 'online' && this.profileName.trim().length > 0 &&
+                this.profileName.trim() !== this.accountName && this.profileSaveState !== 'loading')
+              .onClick(() => {
+                if (native.shellAction('profile-name', this.profileName.trim())) {
+                  this.profileSaveState = 'loading';
+                }
+              });
+            if (this.profileSaveState === 'failed' || this.profileSaveState === 'pending') {
+              Text(this.profileSaveState === 'pending' ? '已保存，等待其他设备同步' : '未能保存，请重试')
+                .fontSize(14).fontColor(MUTED);
+            }
+          }.width('100%').padding(17);
+        } else if (this.panel === 'account') {
+          Column({ space: 12 }) {
+            this.avatar(this.accountName || 'WA', 76, this.accountPhone || this.accountLid);
+            Text(this.accountName || 'WhatsApp 账号').fontSize(22).fontWeight(FontWeight.Bold).fontColor(INK);
+            if (this.accountPhone.length > 0) {
+              Text('+' + this.accountPhone.split('@')[0]).fontSize(15).fontColor(MUTED);
+            }
+          }.width('100%').padding(24);
+        } else if (this.panel === 'call' && this.selectedCall !== null) {
+          Column({ space: 10 }) {
+            this.avatar(this.callTitle(this.selectedCall.chat), 68, this.selectedCall.chat);
+            Text(this.callTitle(this.selectedCall.chat)).fontSize(22).fontWeight(FontWeight.Bold).fontColor(INK);
+            Text(this.callKind(this.selectedCall)).fontSize(15).fontColor(MUTED);
+            Text(messageDay(this.selectedCall.timestamp) + ' ' + messageClock(this.selectedCall.timestamp))
+              .fontSize(15).fontColor(MUTED);
+            if (this.selectedCall.duration > 0) {
+              Text('时长 ' + this.selectedCall.duration.toString() + ' 秒').fontSize(15).fontColor(MUTED);
+            }
+          }.width('100%').padding(24);
+        } else if (this.panel === 'status' && this.selectedStatus !== null) {
+          Column({ space: 12 }) {
+            Text(this.selectedStatus.sender || this.callTitle(this.selectedStatus.author))
+              .fontSize(20).fontWeight(FontWeight.Bold).fontColor(INK);
+            Text(this.selectedStatus.text).fontSize(18).fontColor(INK).padding(18)
+              .width('100%').backgroundColor(AVATAR_BG).borderRadius(17);
+          }.width('100%').padding(17).alignItems(HorizontalAlign.Start);
+        } else {
+          Text(this.cameraError).fontSize(15).fontColor(MUTED).padding(24);
+        }
+      }.layoutWeight(1).width('100%').scrollBar(BarState.Off);
+    }.width('100%').height('100%').backgroundColor(WHITE);
   }
 
   @Builder
@@ -941,16 +1774,25 @@ struct Index {
     if (this.feedback.length > 0) {
       Text(this.feedback).fontSize(13).fontColor('#855324').padding(6);
     }
+    if (this.photoPath.length > 0 && this.photoChat === this.selected) {
+      Row({ space: 12 }) {
+        Image(fileUri.getUriFromPath(this.photoPath)).width(60).height(60)
+          .objectFit(ImageFit.Cover).borderRadius(10).accessibilityText('待发送照片');
+        Text('待发送照片').fontSize(14).fontColor(INK).layoutWeight(1);
+        Button('移除').enabled(!this.sending && !this.preparingPhoto).onClick(() => this.clearPhoto());
+      }.width('100%').padding(10).backgroundColor(WHITE);
+    }
     Row({ space: 8 }) {
       TextArea({ placeholder: '输入消息', text: this.draft })
         .layoutWeight(1).constraintSize({ minHeight: 44, maxHeight: 128 })
         .borderRadius(15).maxLength(4000).fontSize(16).fontColor(INK)
         .placeholderColor(MUTED).backgroundColor(PAPER)
         .onChange((value: string) => this.draft = value);
-      Button(this.sending ? '发送中' : '发送', { type: ButtonType.Normal })
+      Button(this.sending || this.preparingPhoto ? '发送中' : '发送', { type: ButtonType.Normal })
         .height(44).borderRadius(14).backgroundColor(INK).fontColor(WHITE)
-        .enabled(this.status === 'online' && !this.sending && this.draft.trim().length > 0)
-        .onClick(() => this.send());
+        .enabled(this.status === 'online' && !this.sending && !this.preparingPhoto &&
+          (this.draft.trim().length > 0 || (this.photoPath.length > 0 && this.photoChat === this.selected)))
+        .onClick(() => { void this.send(); });
     }.width('100%').padding({ left: 12, right: 12, top: 8, bottom: 8 }).backgroundColor(WHITE);
   }
 
@@ -1017,17 +1859,30 @@ struct Index {
 
   build() {
     Column() {
-      if (this.selected.length > 0) {
-        this.header();
-        if (this.receiptInfo !== null) {
-          this.messageInfo(this.receiptInfo);
-        } else if (this.showingInfo) {
-          this.chatInfo();
-        } else {
-          this.chat();
-        }
-      } else if (this.rootVisible()) {
-        this.homeTabs();
+      if (this.rootVisible() || this.selected.length > 0) {
+        Stack({ alignContent: Alignment.TopStart }) {
+          if (this.rootVisible()) {
+            // Keep the list mounted so its scroll position survives opening a chat.
+            Column() {
+              this.homeTabs();
+            }.width('100%').height('100%')
+              .visibility(this.selected.length === 0 && this.panel.length === 0 ? Visibility.Visible : Visibility.Hidden);
+          }
+          if (this.panel.length > 0) {
+            this.shellPanel();
+          } else if (this.selected.length > 0) {
+            Column() {
+              this.header();
+              if (this.receiptInfo !== null) {
+                this.messageInfo(this.receiptInfo);
+              } else if (this.showingInfo) {
+                this.chatInfo();
+              } else {
+                this.chat();
+              }
+            }.width('100%').height('100%').backgroundColor(PAPER);
+          }
+        }.layoutWeight(1).width('100%');
       } else if (this.openingLocal) {
         Column({ space: 12 }) {
           LoadingProgress().width(28).height(28).color(INK);

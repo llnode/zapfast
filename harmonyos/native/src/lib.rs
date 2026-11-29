@@ -2,12 +2,14 @@
 
 mod history;
 mod recent;
+mod shell;
 
 use diesel::{RunQueryDsl, SqliteConnection};
 use recent::{
     ArchiveHandle, CachedHistory, ChatSummary, ContactName, GroupDelivery, RecentArchive,
 };
 use serde::{Deserialize, Serialize};
+use shell::{Call, ChatList, ShellSnapshot};
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{CStr, CString, c_char};
 use std::fmt::Write;
@@ -88,6 +90,7 @@ struct Snapshot {
     account_lid: String,
     group_info: Option<GroupInfo>,
     group_info_failed: bool,
+    shell: ShellSnapshot,
 }
 
 #[derive(Serialize)]
@@ -126,10 +129,25 @@ struct Core {
 }
 
 enum Command {
-    Send { chat: String, text: String },
-    Load { chat: String, older: bool },
-    Avatar { target: String },
-    GroupInfo { chat: String },
+    Send {
+        chat: String,
+        text: String,
+        image: Option<Vec<u8>>,
+    },
+    Load {
+        chat: String,
+        older: bool,
+    },
+    Avatar {
+        target: String,
+    },
+    GroupInfo {
+        chat: String,
+    },
+    Shell {
+        kind: String,
+        value: String,
+    },
     Stop,
 }
 
@@ -159,6 +177,7 @@ impl Core {
                 account_lid: String::new(),
                 group_info: None,
                 group_info_failed: false,
+                shell: ShellSnapshot::new(),
             },
             sender: None,
             page_size: PAGE_SIZE,
@@ -367,6 +386,13 @@ async fn load_chat(archive: ArchiveHandle, chat: String, older: bool) -> Option<
             let prefetch = !older && !core.prefetched_chats.contains(&chat);
             (core.page_size, from_phone, prefetch)
         };
+        if !older
+            && !chat.is_empty()
+            && archive.read_chat_locally(&chat).is_ok()
+            && let Ok(chats) = archive.chats()
+        {
+            update(|snapshot| snapshot.chats = chats);
+        }
         let Ok((items, more)) = archive.page(&chat, limit) else {
             update(|snapshot| snapshot.history_status = "failed");
             return None;
@@ -706,6 +732,176 @@ fn fetch_group_info(client: &Arc<Client>, archive: ArchiveHandle, id: String) {
     });
 }
 
+async fn shell_action(client: &Arc<Client>, archive: ArchiveHandle, kind: String, value: String) {
+    match kind.as_str() {
+        "channels" | "communities" => shell::refresh_directory(client, kind == "channels"),
+        "contacts" => {
+            let _ = tokio::task::spawn_blocking(move || {
+                let mut archive = archive.lock().expect("recent archive");
+                if let Ok(contacts) = archive.saved_contacts() {
+                    update(|snapshot| snapshot.shell.contacts = contacts);
+                }
+            })
+            .await;
+        }
+        "favorites" | "calls" => {
+            if client.is_logged_in() {
+                let collection = if kind == "calls" {
+                    whatsapp_rust::WAPatchName::Regular
+                } else {
+                    whatsapp_rust::WAPatchName::RegularHigh
+                };
+                let client = Arc::clone(client);
+                tokio::spawn(async move {
+                    let _ = client
+                        .resync_app_state([collection], whatsapp_rust::AppStateResyncMode::Snapshot)
+                        .await;
+                });
+            }
+        }
+        "profile-name" => {
+            let name = value.trim().to_owned();
+            if !client.is_logged_in() || name.is_empty() || name.chars().count() > 25 {
+                update(|snapshot| snapshot.shell.profile_save_state = "failed");
+                return;
+            }
+            let client = Arc::clone(client);
+            tokio::spawn(async move {
+                let result = client.profile().set_push_name(&name).await;
+                update(|snapshot| {
+                    if snapshot.status != "online" {
+                        return;
+                    }
+                    snapshot.shell.profile_save_state = match result {
+                        Ok(whatsapp_rust::PushNameOutcome::Synced) => "ready",
+                        Ok(_) => "pending",
+                        Err(_) => "failed",
+                    };
+                    if snapshot.shell.profile_save_state != "failed" {
+                        snapshot.account_name = name;
+                    }
+                });
+            });
+        }
+        "community-create" => {
+            let Ok(options) = whatsapp_rust::CreateCommunityOptions::new(value) else {
+                update(|snapshot| snapshot.shell.community_create_state = "failed");
+                return;
+            };
+            if !client.is_logged_in() {
+                update(|snapshot| snapshot.shell.community_create_state = "failed");
+                return;
+            }
+            let client = Arc::clone(client);
+            tokio::spawn(async move {
+                let result = client.community().create(options).await;
+                update(|snapshot| {
+                    if snapshot.status != "online" {
+                        return;
+                    }
+                    snapshot.shell.community_create_state =
+                        if result.is_ok() { "ready" } else { "failed" };
+                });
+                shell::refresh_directory(&client, false);
+            });
+        }
+        "list-save" | "list-remove" => {
+            let _ = tokio::task::spawn_blocking(move || {
+                let mut archive = archive.lock().expect("recent archive");
+                let Ok(mut lists) = archive.chat_lists() else {
+                    return;
+                };
+                if kind == "list-remove" {
+                    lists.retain(|list| list.name != value);
+                } else {
+                    let Ok(mut list) = serde_json::from_str::<ChatList>(&value) else {
+                        return;
+                    };
+                    list.name = list.name.trim().to_owned();
+                    if list.name.is_empty() || list.name.chars().count() > 32 {
+                        return;
+                    }
+                    list.chats
+                        .retain(|id| id.parse::<Jid>().is_ok_and(|jid| supported_chat(&jid)));
+                    list.chats.sort_unstable();
+                    list.chats.dedup();
+                    lists.retain(|previous| previous.name != list.name);
+                    lists.push(list);
+                }
+                if archive.set_shell_value("lists", &lists).is_ok() {
+                    update(|snapshot| snapshot.shell.lists = lists);
+                }
+            })
+            .await;
+        }
+        "compose" => {
+            let number = value.trim();
+            if !client.is_logged_in()
+                || !(7..=15).contains(&number.len())
+                || !number.bytes().all(|byte| byte.is_ascii_digit())
+            {
+                update(|snapshot| snapshot.shell.compose_state = "failed");
+                return;
+            }
+            let client = Arc::clone(client);
+            let jid = Jid::pn(number);
+            update(|snapshot| {
+                snapshot.shell.compose_chat.clear();
+                snapshot.shell.compose_state = "loading";
+            });
+            tokio::spawn(async move {
+                let contact = tokio::time::timeout(
+                    Duration::from_secs(12),
+                    client.contacts().is_on_whatsapp(std::slice::from_ref(&jid)),
+                )
+                .await;
+                let chat = match contact {
+                    Ok(Ok(contacts)) if contacts.iter().any(|contact| contact.is_registered) => {
+                        let forms = address_forms(&client, &jid).await;
+                        let core = CORE.lock().expect("session state");
+                        forms
+                            .iter()
+                            .find(|id| core.snapshot.chats.iter().any(|chat| chat.id == **id))
+                            .cloned()
+                            .or_else(|| forms.first().cloned())
+                    }
+                    Ok(Ok(_)) => {
+                        update(|snapshot| snapshot.shell.compose_state = "not_found");
+                        return;
+                    }
+                    _ => {
+                        update(|snapshot| snapshot.shell.compose_state = "failed");
+                        return;
+                    }
+                };
+                let Some(chat) = chat else { return };
+                record_history(
+                    archive,
+                    CachedHistory {
+                        chats: vec![RecentChat {
+                            id: chat.clone(),
+                            title: String::new(),
+                            timestamp: 0,
+                            archived: None,
+                            archive_changed_at: 0,
+                        }],
+                        ..CachedHistory::default()
+                    },
+                    None,
+                )
+                .await;
+                update(|snapshot| {
+                    if snapshot.status == "online" {
+                        snapshot.shell.compose_chat = chat;
+                        snapshot.shell.compose_state = "ready";
+                    }
+                });
+            });
+        }
+        _ => {}
+    }
+}
+
 async fn run(
     directory: &str,
     key: Zeroizing<[u8; 32]>,
@@ -726,7 +922,7 @@ async fn run(
         .iter()
         .any(|device| device.id == 1 && device.linked);
     let archive_path = path.to_str().ok_or("storage_error")?.to_owned();
-    let (archive, chats) = tokio::task::spawn_blocking(move || {
+    let (archive, chats, calls, favorites, lists) = tokio::task::spawn_blocking(move || {
         let mut archive = RecentArchive::open(&archive_path, &pragma).ok()?;
         archive.migrate().ok()?;
         let chats = if saved_link {
@@ -736,7 +932,16 @@ async fn run(
             archive.retain_before_pairing(directory, &pragma).ok()?;
             Vec::new()
         };
-        Some((Arc::new(Mutex::new(archive)), chats))
+        let calls = archive.calls().ok()?;
+        let favorites = archive.favorites().ok()?;
+        let lists = archive.chat_lists().ok()?;
+        Some((
+            Arc::new(Mutex::new(archive)),
+            chats,
+            calls,
+            favorites,
+            lists,
+        ))
     })
     .await
     .map_err(|_| "storage_error")?
@@ -744,10 +949,14 @@ async fn run(
     update(|snapshot| {
         snapshot.chats = chats;
         snapshot.local_ready = saved_link;
+        snapshot.shell.calls = calls;
+        snapshot.shell.favorites = favorites;
+        snapshot.shell.lists = lists;
     });
     let sync_archive = Arc::clone(&archive);
     let inbound_archive = Arc::clone(&archive);
     let metadata_archive = Arc::clone(&archive);
+    let shell_archive = Arc::clone(&archive);
     let mut builder = Bot::builder()
         .with_backend(database.store(1))
         .with_device_props(full_history_device_props())
@@ -796,6 +1005,7 @@ async fn run(
                             snapshot.account_name.clear();
                             snapshot.account_phone.clear();
                             snapshot.account_lid.clear();
+                            snapshot.shell = ShellSnapshot::new();
                             snapshot.group_info = None;
                             snapshot.group_info_failed = false;
                         }
@@ -871,6 +1081,7 @@ async fn run(
                     (known, requested)
                 };
                 recent.reconcile_addresses(&known, requested.as_deref());
+                shell::publish_statuses(recent.take_statuses());
                 let mut result = None;
                 if let (Some(request), Some(chat)) = (request, requested) {
                     if let Ok(jid) = chat.parse::<Jid>() {
@@ -1033,11 +1244,124 @@ async fn run(
                 }
             },
         )
+        .on_event_for(
+            &[
+                EventKind::CallLogHistory,
+                EventKind::CallLogSync,
+                EventKind::FavoritesUpdate,
+                EventKind::MarkChatAsReadUpdate,
+            ],
+            move |event, client| {
+                let archive = Arc::clone(&shell_archive);
+                async move {
+                    if let Event::MarkChatAsReadUpdate(evt) = &*event {
+                        if let Some(read) = evt.action.read {
+                            let ids = address_forms(&client, &evt.jid).await;
+                            let unread = ids
+                                .into_iter()
+                                .map(|id| (id, i64::from(!read), evt.timestamp.timestamp()))
+                                .collect();
+                            record_history(
+                                archive,
+                                CachedHistory {
+                                    unread,
+                                    ..CachedHistory::default()
+                                },
+                                None,
+                            )
+                            .await;
+                        }
+                        return;
+                    }
+                    if let Event::FavoritesUpdate(evt) = &*event {
+                        let mut ids = Vec::new();
+                        for entry in &evt.action.favorites {
+                            if let Some(jid) =
+                                entry.id.as_deref().and_then(|id| id.parse::<Jid>().ok())
+                            {
+                                ids.extend(address_forms(&client, &jid).await);
+                            }
+                        }
+                        ids.sort_unstable();
+                        ids.dedup();
+                        let _ = tokio::task::spawn_blocking(move || {
+                            let mut archive = archive.lock().expect("recent archive");
+                            if matches!(
+                                CORE.lock().expect("session state").snapshot.status,
+                                "unlinked" | "stopping"
+                            ) {
+                                return;
+                            }
+                            if archive.set_shell_value("favorites", &ids).is_ok() {
+                                update(|snapshot| snapshot.shell.favorites = ids);
+                            }
+                        })
+                        .await;
+                        return;
+                    }
+                    let call = match &*event {
+                        Event::CallLogHistory(evt) => {
+                            evt.record.call_id.as_deref().and_then(|id| {
+                                Call::parse(
+                                    id,
+                                    evt.call_creator_jid.as_ref(),
+                                    evt.from_me,
+                                    &evt.record,
+                                )
+                            })
+                        }
+                        Event::CallLogSync(evt) => Call::parse(
+                            &evt.call_id,
+                            Some(&evt.call_creator_jid),
+                            Some(evt.from_me),
+                            &evt.record,
+                        ),
+                        _ => None,
+                    };
+                    if let Some(call) = call {
+                        let _ = tokio::task::spawn_blocking(move || {
+                            let mut archive = archive.lock().expect("recent archive");
+                            if matches!(
+                                CORE.lock().expect("session state").snapshot.status,
+                                "unlinked" | "stopping"
+                            ) {
+                                return;
+                            }
+                            if archive.file_call(&call).is_ok()
+                                && let Ok(calls) = archive.calls()
+                            {
+                                update(|snapshot| snapshot.shell.calls = calls);
+                            }
+                        })
+                        .await;
+                    }
+                }
+            },
+        )
         .on_message(move |ctx| {
             let archive = Arc::clone(&inbound_archive);
             async move {
                 let source = &ctx.info.source;
-                if ctx.info.is_status_stanza || !supported_chat(&source.chat) {
+                if ctx.info.is_status_stanza {
+                    if !source.chat.is_status_broadcast() {
+                        return;
+                    }
+                    let timestamp = ctx.info.timestamp.timestamp();
+                    if timestamp > now() - 86_400
+                        && let Some(text) = message_preview(&ctx.message)
+                    {
+                        let status = shell::Status {
+                            id: ctx.info.id.to_string(),
+                            author: source.sender.to_non_ad_string(),
+                            sender: ctx.info.push_name.to_string(),
+                            text,
+                            timestamp,
+                        };
+                        shell::publish_statuses(vec![status]);
+                    }
+                    return;
+                }
+                if !supported_chat(&source.chat) {
                     return;
                 }
                 let Some(text) = message_preview(&ctx.message) else {
@@ -1059,9 +1383,12 @@ async fn run(
                     timestamp: ctx.info.timestamp.timestamp(),
                     ..Message::default()
                 };
+                let count_new_incoming =
+                    CORE.lock().expect("session state").snapshot.view != message.chat;
                 record_history(
                     archive,
                     CachedHistory {
+                        count_new_incoming,
                         messages: vec![message],
                         ..CachedHistory::default()
                     },
@@ -1089,10 +1416,13 @@ async fn run(
     loop {
         tokio::select! {
             _ = &mut handle => break,
-            _ = history_tick.tick() => prefetch_missing_history(&client),
+            _ = history_tick.tick() => {
+                prefetch_missing_history(&client);
+                shell::publish_statuses(Vec::new());
+            },
             command = commands.recv() => {
-                let (address, text) = match command {
-                    Some(Command::Send { chat, text }) => (chat, text),
+                let (address, text, image) = match command {
+                    Some(Command::Send { chat, text, image }) => (chat, text, image),
                     Some(Command::Load { chat, older }) => {
                         let Some(anchor) = load_chat(Arc::clone(&archive), chat.clone(), older).await else {
                             continue;
@@ -1101,6 +1431,10 @@ async fn run(
                             update(|snapshot| snapshot.history_status = "offline");
                         }
                         request_history(&client, chat, anchor, false);
+                        continue;
+                    }
+                    Some(Command::Shell { kind, value }) => {
+                        shell_action(&client, Arc::clone(&archive), kind, value).await;
                         continue;
                     }
                     Some(Command::Avatar { target }) => {
@@ -1126,13 +1460,27 @@ async fn run(
                     });
                     continue;
                 };
-                let result = client.send_text(chat, text.clone()).await;
-                let failed = result.is_err();
-                if let Ok(sent) = result {
+                let sent = if let Some(bytes) = image {
+                    use whatsapp_rust::media::{ImageOptions, image_message};
+                    use whatsapp_rust::upload::UploadOptions;
+                    use whatsapp_rust::wacore::download::MediaType;
+                    match client.upload(bytes, MediaType::Image, UploadOptions::default()).await {
+                        Ok(upload) => {
+                            let options = if text.is_empty() { ImageOptions::default() }
+                                else { ImageOptions::default().with_caption(text.clone()) };
+                            client.send_message(chat, image_message(upload, options)).await.ok()
+                        }
+                        Err(_) => None,
+                    }
+                } else {
+                    client.send_text(chat, text.clone()).await.ok()
+                };
+                let failed = sent.is_none();
+                if let Some(sent) = sent {
                     let message = Message {
                         id: sent.message_id.to_string(),
                         chat: address,
-                        text,
+                        text: message_preview(&sent.message).unwrap_or(text),
                         outgoing: true,
                         delivery: 1,
                         timestamp: now(),
@@ -1244,8 +1592,45 @@ pub unsafe extern "C" fn wa_send(chat: *const c_char, text: *const c_char) -> bo
     ) else {
         return false;
     };
+    enqueue_send(chat, text, None)
+}
+
+/// Copy a camera JPEG owned by the synchronous Node-API caller into the send queue.
+///
+/// # Safety
+/// The two strings must be NUL-terminated. JPEG bytes must be readable for the given length.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn wa_send_photo(
+    chat: *const c_char,
+    text: *const c_char,
+    image: *const u8,
+    length: usize,
+) -> bool {
+    if chat.is_null()
+        || text.is_null()
+        || image.is_null()
+        || !(4..=12 * 1024 * 1024).contains(&length)
+    {
+        return false;
+    }
+    // SAFETY: Buffers are validated and owned by the caller until this call returns.
+    let (Ok(chat), Ok(text)) = (
+        unsafe { CStr::from_ptr(chat) }.to_str(),
+        unsafe { CStr::from_ptr(text) }.to_str(),
+    ) else {
+        return false;
+    };
+    // SAFETY: Node-API provided a readable Uint8Array of this length.
+    let jpeg = unsafe { std::slice::from_raw_parts(image, length) };
+    if !jpeg.starts_with(&[0xff, 0xd8, 0xff]) {
+        return false;
+    }
+    enqueue_send(chat, text, Some(jpeg.to_vec()))
+}
+
+fn enqueue_send(chat: &str, text: &str, image: Option<Vec<u8>>) -> bool {
     let text = text.trim();
-    if text.is_empty() || text.len() > MAX_TEXT_BYTES {
+    if (text.is_empty() && image.is_none()) || text.len() > MAX_TEXT_BYTES {
         return false;
     }
     let mut core = CORE.lock().expect("session state");
@@ -1262,6 +1647,7 @@ pub unsafe extern "C" fn wa_send(chat: *const c_char, text: *const c_char) -> bo
         .try_send(Command::Send {
             chat: chat.to_owned(),
             text: text.to_owned(),
+            image,
         })
         .is_err()
     {
@@ -1349,6 +1735,51 @@ pub unsafe extern "C" fn wa_group_info(chat: *const c_char) -> bool {
                 })
                 .is_ok()
         })
+}
+
+/// Request a data operation from a top-level phone page.
+///
+/// # Safety
+/// Both strings must remain readable and NUL-terminated during this call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn wa_shell_action(kind: *const c_char, value: *const c_char) -> bool {
+    if kind.is_null() || value.is_null() {
+        return false;
+    }
+    // SAFETY: Node-API owns both synchronous string buffers.
+    let (Ok(kind), Ok(value)) = (
+        unsafe { CStr::from_ptr(kind) }.to_str(),
+        unsafe { CStr::from_ptr(value) }.to_str(),
+    ) else {
+        return false;
+    };
+    let mut core = CORE.lock().expect("session state");
+    let Some(sender) = &core.sender else {
+        return false;
+    };
+    if sender
+        .try_send(Command::Shell {
+            kind: kind.to_owned(),
+            value: value.to_owned(),
+        })
+        .is_err()
+    {
+        return false;
+    }
+    if kind == "profile-name" {
+        core.snapshot.shell.profile_save_state = "loading";
+        core.snapshot.revision = core.snapshot.revision.wrapping_add(1);
+    }
+    if kind == "community-create" {
+        core.snapshot.shell.community_create_state = "loading";
+        core.snapshot.revision = core.snapshot.revision.wrapping_add(1);
+    }
+    if kind == "compose" {
+        core.snapshot.shell.compose_chat.clear();
+        core.snapshot.shell.compose_state = "loading";
+        core.snapshot.revision = core.snapshot.revision.wrapping_add(1);
+    }
+    true
 }
 
 /// Cancel the current pairing attempt or close the connection.

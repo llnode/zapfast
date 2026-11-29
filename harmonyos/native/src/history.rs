@@ -14,6 +14,7 @@ pub(super) struct RecentHistory {
     batch: CachedHistory,
     reached_end: BTreeSet<String>,
     phone_by_lid: BTreeMap<String, String>,
+    statuses: Vec<super::shell::Status>,
 }
 
 impl RecentHistory {
@@ -157,6 +158,16 @@ impl RecentHistory {
                 ..Message::default()
             });
         }
+        if let Some(count) = conversation
+            .unread_count
+            .or_else(|| conversation.marked_as_unread.map(u32::from))
+        {
+            self.batch.unread.push((
+                chat.clone(),
+                i64::from(count),
+                i64::try_from(timestamp).unwrap_or(0),
+            ));
+        }
         self.batch.chats.push(RecentChat {
             id: chat,
             title,
@@ -177,6 +188,39 @@ impl RecentHistory {
         let remainder = stream.remainder()?;
         for mapping in remainder.phone_number_to_lid_mappings {
             recent.learn_address_pair(mapping.pn_jid.as_deref(), mapping.lid_jid.as_deref());
+        }
+        for info in remainder.status_v3_messages {
+            let Some(key) = info.key.as_option() else {
+                continue;
+            };
+            let Some(id) = key.id.as_ref() else {
+                continue;
+            };
+            let Some(author) = key
+                .participant
+                .as_ref()
+                .or(info.participant.as_ref())
+                .and_then(|jid| jid.parse::<Jid>().ok())
+                .filter(|jid| jid.is_pn() || jid.is_lid())
+            else {
+                continue;
+            };
+            let timestamp = info
+                .message_timestamp
+                .and_then(|value| i64::try_from(value).ok())
+                .unwrap_or_default();
+            if timestamp <= super::now() - 86_400 {
+                continue;
+            }
+            if let Some(text) = info.message.as_option().and_then(message_preview) {
+                recent.statuses.push(super::shell::Status {
+                    id: id.clone(),
+                    author: author.to_non_ad_string(),
+                    sender: info.push_name.unwrap_or_default(),
+                    text,
+                    timestamp,
+                });
+            }
         }
         for item in remainder.pushnames {
             if let (Some(id), Some(name)) = (item.id, item.pushname)
@@ -224,6 +268,11 @@ impl RecentHistory {
                 }
             })
             .collect();
+        for (id, _, _) in &mut self.batch.unread {
+            if let Some(resolved) = aliases.get(id) {
+                id.clone_from(resolved);
+            }
+        }
         for summary in &mut self.batch.chats {
             if let Some(id) = aliases.get(&summary.id) {
                 summary.id.clone_from(id);
@@ -271,6 +320,11 @@ impl RecentHistory {
     }
 
     pub(super) fn apply_address_alias(&mut self, alias: &str, requested: &str) {
+        for (id, _, _) in &mut self.batch.unread {
+            if id == alias {
+                *id = requested.to_owned();
+            }
+        }
         for summary in &mut self.batch.chats {
             if summary.id == alias {
                 summary.id = requested.to_owned();
@@ -302,6 +356,10 @@ impl RecentHistory {
         } else {
             "empty"
         }
+    }
+
+    pub(super) fn take_statuses(&mut self) -> Vec<super::shell::Status> {
+        std::mem::take(&mut self.statuses)
     }
 
     pub(super) fn into_batch(self) -> CachedHistory {

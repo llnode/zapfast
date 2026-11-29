@@ -6,9 +6,11 @@
 
 extern bool wa_start(const char *directory, const uint8_t *key, const char *phone);
 extern bool wa_stop(void);
+extern bool wa_shell_action(const char *kind, const char *value);
 extern bool wa_group_info(const char *chat);
 extern bool wa_load_avatar(const char *target);
 extern bool wa_load_chat(const char *chat, bool older);
+extern bool wa_send_photo(const char *chat, const char *text, const uint8_t *image, size_t length);
 extern bool wa_send(const char *chat, const char *message);
 extern char *wa_snapshot(uint32_t revision);
 extern void wa_free(char *value);
@@ -70,6 +72,37 @@ static napi_value send_text(napi_env env, napi_callback_info info)
     return boolean(env, wa_send(chat, text));
 }
 
+static napi_value send_photo(napi_env env, napi_callback_info info)
+{
+    size_t argc = 3;
+    napi_value argv[3];
+    char chat[256];
+    char text[16385];
+    void *bytes = NULL;
+    size_t length = 0;
+    napi_typedarray_type type;
+    if (napi_get_cb_info(env, info, &argc, argv, NULL, NULL) != napi_ok || argc != 3 ||
+        !read_string(env, argv[0], chat, sizeof(chat)) || !read_string(env, argv[1], text, sizeof(text)) ||
+        napi_get_typedarray_info(env, argv[2], &type, &length, &bytes, NULL, NULL) != napi_ok ||
+        type != napi_uint8_array || bytes == NULL) {
+        return boolean(env, false);
+    }
+    return boolean(env, wa_send_photo(chat, text, bytes, length));
+}
+
+static napi_value shell_action(napi_env env, napi_callback_info info)
+{
+    size_t argc = 2;
+    napi_value argv[2];
+    char kind[32];
+    char value[32768];
+    if (napi_get_cb_info(env, info, &argc, argv, NULL, NULL) != napi_ok || argc != 2 ||
+        !read_string(env, argv[0], kind, sizeof(kind)) || !read_string(env, argv[1], value, sizeof(value))) {
+        return boolean(env, false);
+    }
+    return boolean(env, wa_shell_action(kind, value));
+}
+
 static napi_value group_info(napi_env env, napi_callback_info info)
 {
     size_t argc = 1;
@@ -128,6 +161,8 @@ static napi_value initialize(napi_env env, napi_value exports)
     const napi_property_descriptor methods[] = {
         { "start", NULL, start, NULL, NULL, NULL, napi_default, NULL },
         { "stop", NULL, stop, NULL, NULL, NULL, napi_default, NULL },
+        { "sendPhoto", NULL, send_photo, NULL, NULL, NULL, napi_default, NULL },
+        { "shellAction", NULL, shell_action, NULL, NULL, NULL, napi_default, NULL },
         { "groupInfo", NULL, group_info, NULL, NULL, NULL, napi_default, NULL },
         { "loadAvatar", NULL, load_avatar, NULL, NULL, NULL, napi_default, NULL },
         { "loadChat", NULL, load_chat, NULL, NULL, NULL, napi_default, NULL },
