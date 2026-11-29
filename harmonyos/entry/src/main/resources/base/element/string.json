@@ -1,0 +1,8 @@
+{
+  "string": [
+    {
+      "name": "location_permission_reason",
+      "value": "获取当前位置，以便在聊天中分享。"
+    }
+  ]
+}

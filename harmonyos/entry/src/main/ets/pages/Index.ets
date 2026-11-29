@@ -1,5 +1,5 @@
 import { KeyboardAvoidMode, SymbolGlyphModifier, uiMaterial } from '@kit.ArkUI';
-import { common, ConfigurationConstant } from '@kit.AbilityKit';
+import { abilityAccessCtrl, common, ConfigurationConstant } from '@kit.AbilityKit';
 import { preferences } from '@kit.ArkData';
 import { BusinessError, deviceInfo, pasteboard } from '@kit.BasicServicesKit';
 import { fileIo, fileUri, picker } from '@kit.CoreFileKit';
@@ -7,6 +7,7 @@ import { camera, cameraPicker } from '@kit.CameraKit';
 import { image } from '@kit.ImageKit';
 import { hilog } from '@kit.PerformanceAnalysisKit';
 import { photoAccessHelper } from '@kit.MediaLibraryKit';
+import { geoLocationManager } from '@kit.LocationKit';
 import native from 'libwhatsaqq.so';
 import { AvatarCache } from '../service/AvatarCache';
 import { DARK_WALLPAPERS, LIGHT_WALLPAPERS } from '../service/Appearance';
@@ -399,6 +400,7 @@ struct Index {
   @State private photoIsVideo: boolean = false;
   @State private viewingImage: string = '';
   @State private viewingVideo: ChatMessage | null = null;
+  @State private videoMenuKey: string = '';
   @State private videoState: string = 'idle';
   @State private videoPosition: number = 0;
   @State private videoDuration: number = 0;
@@ -431,6 +433,9 @@ struct Index {
   @State private composerTray: string = '';
   @State private attachmentText: string = '';
   @State private attachmentDetail: string = '';
+  @State private locating: boolean = false;
+  @State private locationError: string = '';
+  private locationRequest: number = 0;
   @State private contactToShare: DirectoryEntry | null = null;
   @State private pollMultiple: boolean = true;
   @State private documentUri: string = '';
@@ -705,7 +710,7 @@ struct Index {
       } else if (this.messageActionState === 'ready' && this.messageActionTarget !== null && this.isMessageActionPanel()) {
         this.closePanel();
       } else if (this.messageActionState === 'failed' && this.selected.length > 0 && !this.isMessageActionPanel()) {
-        this.feedback = this.tr('消息操作未确认，请稍后重试。');
+        this.getUIContext().getPromptAction().showToast({ message: this.tr('消息操作未确认，请稍后重试。') });
       }
     }
     if (this.panel === 'compose' && this.composeState === 'loading') {
@@ -929,6 +934,50 @@ struct Index {
     this.composerTray = kind;
     if (kind === 'contact') {
       native.shellAction('contacts', '');
+    } else if (kind === 'location') {
+      void this.locateAttachment();
+    }
+  }
+
+  private async locateAttachment(): Promise<void> {
+    const chat = this.selected;
+    const request = ++this.locationRequest;
+    const isCurrent = (): boolean => this.selected === chat && this.composerTray === 'location' &&
+      request === this.locationRequest;
+    const context = this.getUIContext().getHostContext() as common.UIAbilityContext;
+    this.locating = true;
+    this.locationError = '';
+    try {
+      const result = await abilityAccessCtrl.createAtManager().requestPermissionsFromUser(context,
+        ['ohos.permission.APPROXIMATELY_LOCATION', 'ohos.permission.LOCATION']);
+      if (!isCurrent()) {
+        return;
+      }
+      if (result.authResults[0] !== abilityAccessCtrl.GrantStatus.PERMISSION_GRANTED &&
+        result.authResults[1] !== abilityAccessCtrl.GrantStatus.PERMISSION_GRANTED) {
+        this.locationError = this.tr('请在系统设置中允许定位。');
+        return;
+      }
+      if (!geoLocationManager.isLocationEnabled()) {
+        this.locationError = this.tr('请在系统设置中开启定位服务。');
+        return;
+      }
+      const location = await geoLocationManager.getCurrentLocation({
+        locatingPriority: geoLocationManager.LocatingPriority.PRIORITY_LOCATING_SPEED,
+        locatingTimeoutMs: 10000
+      });
+      if (isCurrent()) {
+        this.attachmentText = location.latitude.toFixed(6);
+        this.attachmentDetail = location.longitude.toFixed(6);
+      }
+    } catch (_) {
+      if (isCurrent()) {
+        this.locationError = this.tr('无法获取当前位置，请重试。');
+      }
+    } finally {
+      if (request === this.locationRequest) {
+        this.locating = false;
+      }
     }
   }
 
@@ -1282,6 +1331,7 @@ struct Index {
   }
 
   private closeChat(): void {
+    this.videoMenuKey = '';
     this.finishInlineEdit();
     this.chatListMounted = false;
     this.showLatest = false;
@@ -2739,7 +2789,7 @@ struct Index {
     } else if (this.isMessageActionPanel()) {
       this.messageActionState = 'failed';
     } else {
-      this.feedback = this.tr('消息操作需要 WhatsApp 连接。');
+      this.getUIContext().getPromptAction().showToast({ message: this.tr('消息操作需要 WhatsApp 连接。') });
     }
   }
 
@@ -2791,6 +2841,32 @@ struct Index {
       this.canForward(message);
   }
 
+  private dismissBubbleMenu(): void {
+    if (this.videoMenuKey) {
+      this.videoMenuKey = '';
+    } else {
+      this.getUIContext().getContextMenuController().close();
+    }
+  }
+
+  private chooseReaction(message: ChatMessage, emoji: string): void {
+    if (this.panel === 'reaction-picker') {
+      this.closePanel();
+    } else {
+      this.dismissBubbleMenu();
+    }
+    this.requestMessageAction('message-react', message, message.reaction === emoji ? '' : emoji);
+  }
+
+  private showReactionPicker(message: ChatMessage): void {
+    this.dismissBubbleMenu();
+    setTimeout(() => {
+      if (!this.panel && this.selected === message.chat) {
+        this.openMessageAction('reaction-picker', message);
+      }
+    }, 320);
+  }
+
   @Builder
   private reactionBar(message: ChatMessage) {
     Row({ space: 2 }) {
@@ -2799,11 +2875,11 @@ struct Index {
           Text(emoji).width('100%').fontSize(21).textAlign(TextAlign.Center);
         }.width(31).height(39).padding(0).backgroundColor(Color.Transparent)
           .accessibilityText(emoji)
-          .onClick(() => this.requestMessageAction('message-react', message, message.reaction === emoji ? '' : emoji));
+          .onClick(() => this.chooseReaction(message, emoji));
       }, (emoji: string): string => emoji);
       Button('+', { type: ButtonType.Circle }).width(32).height(32).fontSize(20).padding(0)
         .backgroundColor(PAPER).fontColor(INK).accessibilityText(this.tr('更多回应'))
-        .onClick(() => this.openMessageAction('reaction-picker', message));
+        .onClick(() => this.showReactionPicker(message));
     }.justifyContent(FlexAlign.Center).padding({ top: 4, bottom: 4 });
   }
 
@@ -2870,8 +2946,7 @@ struct Index {
         } else if (this.panel === 'reaction-picker') {
           this.emojiPicker((emoji: string) => {
             if (this.messageActionTarget !== null) {
-              this.requestMessageAction('message-react', this.messageActionTarget,
-                this.messageActionTarget.reaction === emoji ? '' : emoji);
+              this.chooseReaction(this.messageActionTarget, emoji);
             }
           });
         } else {
@@ -2975,10 +3050,21 @@ struct Index {
           this.chip(this.tr('发送所选联系人'), true, () => this.sendStructuredAttachment());
         }
       } else {
+        if (this.composerTray === 'location') {
+          if (this.locating) {
+            Text(this.tr('正在获取当前位置…')).fontSize(13).fontColor(BUBBLE_META);
+          } else if (this.locationError) {
+            Row({ space: 8 }) {
+              Text(this.locationError).fontSize(13).fontColor(BUBBLE_META).layoutWeight(1);
+              this.chip(this.tr('重试'), false, () => { void this.locateAttachment(); });
+            }.width('100%');
+          }
+        }
         TextInput({
           placeholder: this.composerTray === 'location' ? this.tr('纬度') : this.composerTray === 'event' ? this.tr('活动名称') : this.tr('投票问题'),
           text: this.attachmentText
-        }).height(39).maxLength(120).onChange((value: string) => { this.attachmentText = value; });
+        }).height(39).maxLength(120).enabled(this.composerTray !== 'location' || !this.locating)
+          .onChange((value: string) => { this.attachmentText = value; });
         if (this.composerTray === 'poll') {
           TextArea({ placeholder: this.tr('每行填写一个投票选项'), text: this.attachmentDetail }).height(84).maxLength(2048)
             .onChange((value: string) => { this.attachmentDetail = value; });
@@ -2990,10 +3076,13 @@ struct Index {
         } else {
           TextInput({ placeholder: this.composerTray === 'location' ? this.tr('经度') : 'YYYY-MM-DD HH:mm',
             text: this.attachmentDetail }).height(39).maxLength(32)
+            .enabled(this.composerTray !== 'location' || !this.locating)
             .onChange((value: string) => { this.attachmentDetail = value; });
         }
         Button(this.sending ? this.tr('发送中') : this.tr('发送'), { type: ButtonType.Capsule }).height(38)
-          .backgroundColor('#008069').fontColor('#FFFFFF').enabled(this.status === 'online' && !this.sending)
+          .backgroundColor('#008069').fontColor('#FFFFFF').enabled(this.status === 'online' && !this.sending &&
+            (this.composerTray !== 'location' || (!this.locating &&
+              this.attachmentText.trim().length > 0 && this.attachmentDetail.trim().length > 0)))
           .onClick(() => this.sendStructuredAttachment());
       }
     }.width('100%').padding(12).backgroundColor($r('app.color.zap_composer')).borderRadius(18)
@@ -3165,13 +3254,19 @@ struct Index {
         Image(fileUri.getUriFromPath(message.imagePath)).width(174).height(122)
           .objectFit(ImageFit.Contain)
           .borderRadius(9).accessibilityText(this.tr('聊天图片，点击查看'))
-          .onClick(() => this.openImage(message));
+          .onClick(() => this.openImage(message))
+          .bindContextMenu(this.bubbleMenu(message), ResponseType.LongPress, {
+            systemMaterial: this.menuMaterial, preview: MenuPreviewMode.IMAGE
+          });
       } else {
         Row({ space: 7 }) {
           SymbolGlyph($r('sys.symbol.picture_on_square')).fontSize(20).fontColor([BUBBLE_META]);
           Text(message.hasImage ? this.tr('加载图片') : this.tr('从 iPhone 取回图片')).fontSize(14).fontColor(BUBBLE_TEXT);
         }.width('100%').height(68).justifyContent(FlexAlign.Center)
           .onClick(() => this.requestImage(message, true))
+          .bindContextMenu(this.bubbleMenu(message), ResponseType.LongPress, {
+            systemMaterial: this.menuMaterial
+          })
           .onVisibleAreaChange([0, 0.5], (visible: boolean, ratio: number) => {
             if (visible && ratio >= 0.5 && message.hasImage) {
               this.requestImage(message, false);
@@ -3309,7 +3404,25 @@ struct Index {
             .align(Alignment.BottomEnd).margin(6);
         }
       }.width(174).height(122).borderRadius(9).clip(true).backgroundColor('#5037494F')
-        .accessibilityText(this.tr('播放视频')).onClick(() => this.openVideo(message))
+        .accessibilityText(this.tr('播放视频'))
+        .onClick(() => {
+          if (!this.videoMenuKey) {
+            this.openVideo(message);
+          }
+        })
+        .gesture(LongPressGesture({ fingers: 1, duration: 450 }).onAction(() => {
+          this.videoMenuKey = this.thumbnailKey(message);
+        }))
+        .bindContextMenu(this.videoMenuKey === this.thumbnailKey(message), this.bubbleMenu(message), {
+          placement: message.outgoing ? Placement.BottomRight : Placement.BottomLeft,
+          systemMaterial: this.menuMaterial,
+          preview: MenuPreviewMode.IMAGE,
+          onDisappear: () => {
+            if (this.videoMenuKey === this.thumbnailKey(message)) {
+              this.videoMenuKey = '';
+            }
+          }
+        })
         .onVisibleAreaChange([0, 0.5], (visible: boolean, ratio: number) => {
           if (visible && ratio >= 0.5 && message.hasVideo && !message.videoPoster) {
             this.requestVideo(message, true);
@@ -3756,11 +3869,15 @@ struct Index {
                     }
                   }
                   Column() {
-                    Column() { this.messageBubble(row); }
-                      .alignItems(HorizontalAlign.Start)
-                      .bindContextMenu(this.bubbleMenu(row.message), ResponseType.LongPress, {
-                        systemMaterial: this.menuMaterial, preview: MenuPreviewMode.IMAGE
-                      });
+                    if (this.isImage(row.message) || this.isVideo(row.message)) {
+                      this.messageBubble(row);
+                    } else {
+                      Column() { this.messageBubble(row); }
+                        .alignItems(HorizontalAlign.Start)
+                        .bindContextMenu(this.bubbleMenu(row.message), ResponseType.LongPress, {
+                          systemMaterial: this.menuMaterial, preview: MenuPreviewMode.IMAGE
+                        });
+                    }
                     if (row.message.reaction.length > 0) {
                       this.reactionBadge(row.message.reaction);
                     }
