@@ -1,5 +1,5 @@
 import { KeyboardAvoidMode, SymbolGlyphModifier, uiMaterial } from '@kit.ArkUI';
-import { abilityAccessCtrl, common, ConfigurationConstant } from '@kit.AbilityKit';
+import { abilityAccessCtrl, bundleManager, common, ConfigurationConstant } from '@kit.AbilityKit';
 import { preferences } from '@kit.ArkData';
 import { BusinessError, deviceInfo, pasteboard } from '@kit.BasicServicesKit';
 import { fileIo, fileUri, picker } from '@kit.CoreFileKit';
@@ -488,6 +488,7 @@ struct Index {
   @State private localReady: boolean = false;
   @State private historyWriteFailed: boolean = false;
   @State private historyBackfill: number = 0;
+  @State private appVersion: string = '';
   @State private accountName: string = '';
   @State private accountPhone: string = '';
   @State private accountLid: string = '';
@@ -541,6 +542,7 @@ struct Index {
       this.appearanceLoaded = true;
       void this.loadAppearance();
       void this.loadLanguage();
+      void this.loadAppVersion();
     }
     if (this.appLanguage === 'system' && this.appLocale !== resolveAppLocale('system')) {
       void this.applyLanguage('system', false);
@@ -2218,11 +2220,23 @@ struct Index {
       .width('100%').padding({ top: 8, bottom: 2 });
   }
 
+  private async loadAppVersion(): Promise<void> {
+    try {
+      const bundle = await bundleManager.getBundleInfoForSelf(bundleManager.BundleFlag.GET_BUNDLE_INFO_DEFAULT);
+      this.appVersion = bundle.versionName;
+    } catch (error) {
+      hilog.warn(0xD002, 'WhatsAqq', 'Unable to read the app version: %{public}d', (error as BusinessError).code);
+    }
+  }
+
   @Builder
-  private menuRow(icon: Resource, title: string, action: () => void) {
+  private menuRow(icon: Resource, title: string, action: () => void, detail: string = '') {
     Row({ space: 12 }) {
       SymbolGlyph(icon).fontSize(21).fontColor([INK]);
       Text(title).fontSize(16).fontColor(INK).layoutWeight(1);
+      if (detail) {
+        Text(detail).fontSize(14).fontColor(MUTED);
+      }
       SymbolGlyph($r('sys.symbol.chevron_right')).fontSize(13).fontColor([MUTED]);
     }.width('100%').constraintSize({ minHeight: 54 }).padding({ left: 14, right: 14 }).onClick(action);
   }
@@ -2348,6 +2362,19 @@ struct Index {
             this.menuRow($r('sys.symbol.paintpalette'), this.tr('外观'), () => this.tapAppearance());
             Divider().color(LINE).margin({ left: 47 });
             this.menuRow($r('sys.symbol.translate'), this.tr('语言'), () => { this.feedback = ''; this.panel = 'language'; });
+          }.width('100%').backgroundColor(WHITE).borderRadius(18);
+          Column() {
+            this.menuRow($r('sys.symbol.link'), this.tr('开源项目'), () => {
+              void this.openMessageLink('https://github.com/crmne/zapfast');
+            }, 'ZapFast');
+            if (this.appVersion) {
+              Divider().color(LINE).margin({ left: 47 });
+              Row({ space: 12 }) {
+                SymbolGlyph($r('sys.symbol.info_circle')).fontSize(21).fontColor([INK]);
+                Text(this.tr('应用版本')).fontSize(16).fontColor(INK).layoutWeight(1);
+                Text(this.appVersion).fontSize(14).fontColor(MUTED);
+              }.width('100%').constraintSize({ minHeight: 54 }).padding({ left: 14, right: 14 });
+            }
           }.width('100%').backgroundColor(WHITE).borderRadius(18);
         }.width('100%').padding({ left: HOME_INSET, right: HOME_INSET, top: HOME_ACTION_HEIGHT + this.topInset() + 3, bottom: 95 + this.bottomInset() });
       }.width('100%').height('100%').scrollBar(BarState.Off);
