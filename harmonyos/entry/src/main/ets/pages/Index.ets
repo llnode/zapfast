@@ -17,6 +17,7 @@ import { loadSessionKey } from '../service/SessionKey';
 import { MessageLinkPart, messageLinkParts, youtubePlayback, youtubePreviews } from '../service/MessageLinks';
 import { messageClock, messageDay, displayMessageDate } from '../service/MessageTime';
 import { prepareVideo } from '../service/VideoPreparation';
+import { ChatLocationCard, SharedLocation } from '../service/ChatLocationCard';
 
 const PAPER = $r('app.color.app_paper');
 const IMMERSIVE_MATERIAL_API = 26;
@@ -135,6 +136,18 @@ interface MessageReference {
   outgoing: boolean;
 }
 
+interface SharedContact {
+  name: string;
+  phone: string;
+  number: string;
+}
+
+interface SharedPoll {
+  title: string;
+  options: string[];
+  multiple: boolean;
+}
+
 interface ChatMessage {
   id: string;
   chat: string;
@@ -155,6 +168,16 @@ interface ChatMessage {
   videoPath: string;
   videoPoster: string;
   videoSeconds: number;
+  location?: SharedLocation;
+  contacts?: SharedContact[];
+  poll?: SharedPoll;
+}
+
+function structuredMessageKey(message: ChatMessage): string {
+  if (message.location || message.contacts || message.poll) {
+    return JSON.stringify([message.location, message.contacts, message.poll]);
+  }
+  return '';
 }
 
 interface MessageRow {
@@ -215,7 +238,8 @@ class ChatMessages implements IDataSource {
           previous[oldIndex].videoPoster !== next[index].videoPoster ||
           previous[oldIndex].hasVideo !== next[index].hasVideo || previous[oldIndex].videoSeconds !== next[index].videoSeconds ||
           previous[oldIndex].imagePath !== next[index].imagePath || previous[oldIndex].hasImage !== next[index].hasImage || previous[oldIndex].delivery !== next[index].delivery || previous[oldIndex].reaction !== next[index].reaction || previous[oldIndex].editedAt !== next[index].editedAt || previous[oldIndex].sender !== next[index].sender ||
-          previous[oldIndex].groupDelivered !== next[index].groupDelivered || previous[oldIndex].groupRead !== next[index].groupRead) {
+          previous[oldIndex].groupDelivered !== next[index].groupDelivered || previous[oldIndex].groupRead !== next[index].groupRead ||
+          structuredMessageKey(previous[oldIndex]) !== structuredMessageKey(next[index])) {
           operations.push({ type: DataOperationType.CHANGE, index: index });
         }
         oldIndex++;
@@ -1068,20 +1092,7 @@ struct Index {
       this.queueAttachment(JSON.stringify({
         kind: 'contact', name: this.contactToShare.title, number: this.contactToShare.id.split('@')[0]
       }));
-    } else if (this.composerTray === 'event') {
-      const parts = this.attachmentDetail.trim().match(/^(\d{4})-(\d{2})-(\d{2}) (\d{2}):(\d{2})$/);
-      if (!title || parts === null) {
-        this.feedback = this.tr('请输入活动名称和本机时间，格式为 YYYY-MM-DD HH:mm。');
-        return;
-      }
-      const start = new Date(Number(parts[1]), Number(parts[2]) - 1, Number(parts[3]), Number(parts[4]), Number(parts[5]));
-      if (start.getMonth() !== Number(parts[2]) - 1 || start.getDate() !== Number(parts[3]) ||
-        start.getHours() !== Number(parts[4]) || start.getMinutes() !== Number(parts[5]) ||
-        start.getTime() <= Date.now()) {
-        this.feedback = this.tr('请选择有效的未来时间。');
-        return;
-      }
-      this.queueAttachment(JSON.stringify({ kind: 'event', title: title, start: Math.floor(start.getTime() / 1000) }));
+
     }
   }
 
@@ -2998,19 +3009,19 @@ struct Index {
         this.attachmentIcon($r('sys.symbol.picture_on_square'), this.tr('照片'), '#2786D4', () => {
           this.composerTray = ''; void this.choosePhoto();
         });
+        this.attachmentIcon($r('sys.symbol.video'), this.tr('视频'), '#2786D4', () => {
+          this.composerTray = ''; void this.choosePhoto(true);
+        });
         this.attachmentIcon($r('sys.symbol.camera'), this.tr('相机'), '#637986', () => {
           this.composerTray = ''; void this.takePhoto();
         });
         this.attachmentIcon($r('sys.symbol.mappin_and_rectangle'), this.tr('位置'), '#00896F', () => this.openAttachment('location'));
-        this.attachmentIcon($r('sys.symbol.person'), this.tr('联系人'), '#687D87', () => this.openAttachment('contact'));
       }.width('100%');
       Row() {
+        this.attachmentIcon($r('sys.symbol.person'), this.tr('联系人'), '#687D87', () => this.openAttachment('contact'));
         this.attachmentIcon($r('sys.symbol.doc'), this.tr('文档'), '#008BB6', () => { void this.chooseDocument(); });
         this.attachmentIcon($r('sys.symbol.list_bullet'), this.tr('投票'), '#A96B08', () => this.openAttachment('poll'));
-        this.attachmentIcon($r('sys.symbol.calendar'), this.tr('活动'), '#C34561', () => this.openAttachment('event'));
-        this.attachmentIcon($r('sys.symbol.video'), this.tr('视频'), '#2786D4', () => {
-          this.composerTray = ''; void this.choosePhoto(true);
-        });
+        Blank().layoutWeight(1);
       }.width('100%');
     }.width('100%').padding({ top: 8, bottom: 4 }).borderRadius(20)
       .backgroundColor($r('app.color.zap_composer'));
@@ -3021,7 +3032,7 @@ struct Index {
     Column({ space: 9 }) {
       Row({ space: 8 }) {
         Text(this.composerTray === 'location' ? this.tr('发送位置') : this.composerTray === 'contact' ? this.tr('分享联系人') :
-          this.composerTray === 'poll' ? this.tr('创建投票') : this.composerTray === 'event' ? this.tr('新建活动') : this.tr('发送文档'))
+          this.composerTray === 'poll' ? this.tr('创建投票') : this.tr('发送文档'))
           .fontSize(16).fontWeight(FontWeight.Bold).fontColor(BUBBLE_TEXT).layoutWeight(1);
         Button(this.tr('关闭')).fontSize(12).fontColor(BUBBLE_META).backgroundColor(Color.Transparent)
           .onClick(() => { this.composerTray = ''; });
@@ -3061,7 +3072,7 @@ struct Index {
           }
         }
         TextInput({
-          placeholder: this.composerTray === 'location' ? this.tr('纬度') : this.composerTray === 'event' ? this.tr('活动名称') : this.tr('投票问题'),
+          placeholder: this.composerTray === 'location' ? this.tr('纬度') : this.tr('投票问题'),
           text: this.attachmentText
         }).height(39).maxLength(120).enabled(this.composerTray !== 'location' || !this.locating)
           .onChange((value: string) => { this.attachmentText = value; });
@@ -3222,7 +3233,7 @@ struct Index {
           }
         });
       }
-      if (['location', 'contact', 'document', 'poll', 'event'].includes(this.composerTray)) {
+      if (['location', 'contact', 'document', 'poll'].includes(this.composerTray)) {
         this.attachmentEditor();
       }
     }.width('100%').padding({ left: 9, right: 9, top: 5, bottom: this.keyboardHeight > 0 ? 4 : 7 });
@@ -3789,6 +3800,70 @@ struct Index {
       .expandSafeArea([SafeAreaType.SYSTEM], [SafeAreaEdge.TOP, SafeAreaEdge.BOTTOM]);
   }
 
+  private messageSharedContact(contact: SharedContact): void {
+    const id = contact.number + '@s.whatsapp.net';
+    const chat = this.chats.find((item: ChatRow): boolean => item.id === id);
+    if (chat !== undefined) {
+      this.openChat(chat);
+    } else {
+      this.composeSearch = '+' + contact.number;
+      this.composeState = 'idle';
+      this.panel = 'compose';
+      this.findContact(contact.number);
+    }
+  }
+
+  private async showSharedContact(contact: SharedContact): Promise<void> {
+    const canMessage = Boolean(contact.number);
+    try {
+      const result = await this.getUIContext().getPromptAction().showDialog({
+        title: contact.name || this.tr('联系人'),
+        message: contact.phone || this.tr('联系人'),
+        buttons: canMessage
+          ? [{ text: this.tr('取消'), color: MUTED }, { text: this.tr('发消息'), color: ACTION_GREEN }]
+          : [{ text: this.tr('关闭'), color: ACTION_GREEN }]
+      });
+      if (canMessage && result.index === 1) {
+        this.messageSharedContact(contact);
+      }
+    } catch (_) {
+      // The dialog was dismissed.
+    }
+  }
+
+  @Builder
+  private contactCard(contact: SharedContact) {
+    Column() {
+      Row({ space: 9 }) {
+        this.avatar(contact.name || contact.phone, 35, contact.number ? contact.number + '@s.whatsapp.net' : '');
+        Text(contact.name || contact.phone || this.tr('联系人')).fontSize(16).fontWeight(FontWeight.Medium)
+          .fontColor(BUBBLE_TEXT).layoutWeight(1).maxLines(2).textOverflow({ overflow: TextOverflow.Ellipsis });
+        SymbolGlyph($r('sys.symbol.chevron_right')).fontSize(14).fontColor([BUBBLE_META]);
+      }.width('100%').padding({ top: 5, bottom: 8 }).onClick(() => { void this.showSharedContact(contact); });
+      if (contact.number) {
+        Divider().strokeWidth('1px').color(ROW_SEPARATOR);
+        Button(this.tr('发消息'), { type: ButtonType.Normal }).height(36).width('100%')
+          .fontSize(14).fontColor(ACTION_GREEN).backgroundColor(Color.Transparent)
+          .onClick(() => this.messageSharedContact(contact));
+      }
+    }.width(238).constraintSize({ maxWidth: '100%' });
+  }
+
+  @Builder
+  private pollCard(poll: SharedPoll) {
+    Column({ space: 9 }) {
+      Text(poll.title).fontSize(16).fontWeight(FontWeight.Bold).fontColor(BUBBLE_TEXT);
+      Text(poll.multiple ? this.tr('可以选择多个选项') : this.tr('只能选择一个选项'))
+        .fontSize(12).fontColor(BUBBLE_META);
+      ForEach(poll.options, (option: string) => {
+        Row({ space: 9 }) {
+          Circle({ width: 15, height: 15 }).fill(Color.Transparent).stroke(BUBBLE_META).strokeWidth(1.3);
+          Text(option).fontSize(15).fontColor(BUBBLE_TEXT).layoutWeight(1);
+        }.width('100%').padding({ top: 3, bottom: 4 });
+      }, (_option: string, index: number): string => index.toString());
+    }.width(238).constraintSize({ maxWidth: '100%' }).alignItems(HorizontalAlign.Start);
+  }
+
   @Builder
   private messageBubble(row: MessageRow) {
     Column({ space: 4 }) {
@@ -3809,6 +3884,18 @@ struct Index {
         this.photoBubble(row.message);
       } else if (this.isVideo(row.message)) {
         this.videoBubble(row.message);
+      } else if (row.message.location !== undefined) {
+        ChatLocationCard({ location: row.message.location, locationLabel: this.tr('位置'),
+          openLabel: this.tr('在地图中打开'), failureLabel: this.tr('无法打开地图。') });
+        Row() { this.bubbleMetadata(row.message); }.alignSelf(ItemAlign.End);
+      } else if (row.message.contacts && row.message.contacts.length > 0) {
+        ForEach(row.message.contacts, (contact: SharedContact) => {
+          this.contactCard(contact);
+        }, (_contact: SharedContact, index: number): string => index.toString());
+        Row() { this.bubbleMetadata(row.message); }.alignSelf(ItemAlign.End);
+      } else if (row.message.poll !== undefined) {
+        this.pollCard(row.message.poll);
+        Row() { this.bubbleMetadata(row.message); }.alignSelf(ItemAlign.End);
       } else if (this.compactMessage(row.message)) {
         Row({ space: 7 }) {
           this.bubbleText(row.message);
@@ -3896,7 +3983,7 @@ struct Index {
           }, (row: MessageRow): string =>
             JSON.stringify([row.message.id, row.message.outgoing, row.message.author, row.day,
               row.tailed, row.message.delivery, row.message.sender, row.message.groupDelivered, row.message.groupRead, row.message.reaction, row.message.editedAt, row.message.hasImage, row.message.imagePath,
-              row.message.hasVideo, row.message.videoPoster, row.message.videoPath, row.message.videoSeconds]));
+              row.message.hasVideo, row.message.videoPoster, row.message.videoPath, row.message.videoSeconds, structuredMessageKey(row.message)]));
         }.width('100%').height('100%').padding({ left: 13, right: 13 })
           .contentStartOffset(66 + this.topInset()).contentEndOffset(this.chatInputInset + this.chatBottomInset() + 10)
           .cachedCount(7)

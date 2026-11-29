@@ -2,8 +2,8 @@
 
 use super::recent::{CachedHistory, ContactName, GroupDelivery};
 use super::{
-    GroupInfo, GroupMember, Message, RecentChat, chat_image, chat_video, edit_payload,
-    message_preview, quoted_text, supported_chat,
+    GroupInfo, GroupMember, Message, RecentChat, chat_contacts, chat_image, chat_location,
+    chat_poll, chat_video, edit_payload, message_preview, quoted_text, supported_chat,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use whatsapp_rust::prelude::{Jid, wa};
@@ -210,6 +210,9 @@ impl RecentHistory {
                 quote: quoted_text(content),
                 image: chat_image(content),
                 video: chat_video(content),
+                location: chat_location(content),
+                contacts: chat_contacts(content),
+                poll: chat_poll(content),
                 edited_at,
                 outgoing: key.from_me.unwrap_or(false),
                 delivery,

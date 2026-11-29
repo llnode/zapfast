@@ -392,6 +392,41 @@ impl RecentArchive {
             .bind::<BigInt, _>(i64::from(message.outgoing))
             .bind::<Text, _>(author)
             .execute(connection)?;
+            if inserted == 0
+                && let Some(location) = &message.location
+            {
+                // Re-import can restore coordinates that older clients saved as a text label.
+                let encoded = Zeroizing::new(serde_json::to_string(location)?);
+                diesel::sql_query(
+                    "UPDATE whatsaqq_messages
+                       SET payload = CAST(json_set(CAST(payload AS TEXT), '$.location', json(?)) AS BLOB)
+                     WHERE chat = ? AND id = ? AND outgoing = ? AND author = ?
+                       AND (json_type(CAST(payload AS TEXT), '$.location') IS NULL
+                            OR json_type(CAST(payload AS TEXT), '$.location') = 'null'
+                            OR (? = 1 AND COALESCE(json_extract(CAST(payload AS TEXT), '$.location.thumbnail'), '') = ''))",
+                )
+                .bind::<Text, _>(encoded.as_str())
+                .bind::<Text, _>(&message.chat).bind::<Text, _>(&message.id)
+                .bind::<BigInt, _>(i64::from(message.outgoing)).bind::<Text, _>(author)
+                .bind::<BigInt, _>(i64::from(!location.thumbnail.is_empty()))
+                .execute(connection)?;
+            }
+            if inserted == 0 && (!message.contacts.is_empty() || message.poll.is_some()) {
+                let metadata = if let Some(poll) = &message.poll {
+                    serde_json::json!({ "poll": poll })
+                } else {
+                    serde_json::json!({ "contacts": message.contacts })
+                };
+                let encoded = Zeroizing::new(metadata.to_string());
+                diesel::sql_query(
+                    "UPDATE whatsaqq_messages SET payload = CAST(json_patch(CAST(payload AS TEXT), ?) AS BLOB)
+                     WHERE chat = ? AND id = ? AND outgoing = ? AND author = ?",
+                )
+                .bind::<Text, _>(encoded.as_str())
+                .bind::<Text, _>(&message.chat).bind::<Text, _>(&message.id)
+                .bind::<BigInt, _>(i64::from(message.outgoing)).bind::<Text, _>(author)
+                .execute(connection)?;
+            }
             if let Some(image) = &message.image {
                 let encoded = Zeroizing::new(image.encode_to_vec());
                 diesel::sql_query(
@@ -1163,6 +1198,79 @@ mod tests {
             timestamp: index,
             ..Message::default()
         }
+    }
+
+    #[test]
+    fn structured_content_restores_old_labels_and_survives_reopening() {
+        use crate::{chat_contacts, chat_location, chat_poll, wa};
+        use whatsapp_rust::prelude::MessageField;
+
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("session.db");
+        let key = key_pragma(&[21; 32]);
+        let mut archive = RecentArchive::open(path.to_str().unwrap(), &key).unwrap();
+        let chat = "12025550100@s.whatsapp.net";
+        let mut location = message(chat, 10);
+        location.text = "[位置]".to_owned();
+        let mut contact = message(chat, 11);
+        contact.text = "[联系人]".to_owned();
+        let mut poll = message(chat, 12);
+        poll.text = "[投票]".to_owned();
+        archive
+            .store(CachedHistory {
+                messages: vec![location.clone(), contact.clone(), poll.clone()],
+                ..CachedHistory::default()
+            })
+            .unwrap();
+
+        let mut payload = wa::Message::default();
+        let mut point = wa::message::LocationMessage::default();
+        point.degrees_latitude = Some(0.0);
+        point.degrees_longitude = Some(-74.0);
+        point.name = Some("Fixture".into());
+        point.jpeg_thumbnail = Some(vec![0xff, 0xd8, 0xff, 0xd9]);
+        payload.location_message = MessageField::some(point);
+        location.location = chat_location(&payload);
+        assert!(location.location.is_some());
+
+        let mut payload = wa::Message::default();
+        let mut card = wa::message::ContactMessage::default();
+        card.vcard = Some("BEGIN:VCARD\r\nFN:Fixture Contact\r\nitem1.TEL;TYPE=CELL;waid=12025550177:+1 202 555 0177\r\nEND:VCARD".into());
+        payload.contact_message = MessageField::some(card);
+        contact.contacts = chat_contacts(&payload);
+
+        let mut payload = wa::Message::default();
+        let mut creation = wa::message::PollCreationMessage::default();
+        creation.name = Some("Fixture question".into());
+        creation.selectable_options_count = Some(1);
+        let mut option = wa::message::poll_creation_message::Option::default();
+        option.option_name = Some("Fixture choice".into());
+        creation.options.push(option);
+        payload.poll_creation_message_v5 = MessageField::some(creation);
+        poll.poll = chat_poll(&payload);
+
+        archive
+            .store(CachedHistory {
+                messages: vec![location, contact, poll],
+                ..CachedHistory::default()
+            })
+            .unwrap();
+        drop(archive);
+
+        let mut archive = RecentArchive::open(path.to_str().unwrap(), &key).unwrap();
+        let rows = archive.page(chat, 20).unwrap().0;
+        assert_eq!(rows.len(), 3);
+        let point = rows.iter().find_map(|row| row.location.as_ref()).unwrap();
+        assert_eq!((point.latitude, point.longitude), (0.0, -74.0));
+        assert_eq!(point.name, "Fixture");
+        assert!(!point.thumbnail.is_empty());
+        let contact = rows.iter().find_map(|row| row.contacts.first()).unwrap();
+        assert_eq!(contact.name, "Fixture Contact");
+        assert_eq!(contact.number, "12025550177");
+        let poll = rows.iter().find_map(|row| row.poll.as_ref()).unwrap();
+        assert_eq!(poll.title, "Fixture question");
+        assert_eq!(poll.options, vec!["Fixture choice"]);
+        assert!(!poll.multiple);
     }
 
     #[test]

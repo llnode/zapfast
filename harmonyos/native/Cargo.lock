@@ -2079,6 +2079,7 @@ dependencies = [
 name = "whatsaqq-core"
 version = "0.1.0"
 dependencies = [
+ "base64 0.22.1",
  "diesel",
  "fastframe-log",
  "libsqlite3-sys",

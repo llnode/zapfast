@@ -75,6 +75,39 @@ struct Message {
     video_poster: String,
     #[serde(default)]
     video_seconds: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    location: Option<SharedLocation>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    contacts: Vec<SharedContact>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    poll: Option<SharedPoll>,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct SharedLocation {
+    latitude: f64,
+    longitude: f64,
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    address: String,
+    #[serde(default)]
+    thumbnail: String,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+struct SharedContact {
+    name: String,
+    phone: String,
+    number: String,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+struct SharedPoll {
+    title: String,
+    options: Vec<String>,
+    multiple: bool,
 }
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -268,7 +301,7 @@ fn message_preview(message: &wa::Message) -> Option<String> {
         "通话"
     } else if body.location_message.is_set() || body.live_location_message.is_set() {
         "位置"
-    } else if body.poll_creation_message.is_set() || body.poll_creation_message_v3.is_set() {
+    } else if poll_creation(body).is_some() {
         "投票"
     } else if body.event_message.is_set() {
         "活动"
@@ -281,6 +314,161 @@ fn message_preview(message: &wa::Message) -> Option<String> {
             None => format!("[{label}]"),
         },
     )
+}
+
+fn chat_location(message: &wa::Message) -> Option<SharedLocation> {
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
+    if message.is_ephemeral() || message.is_view_once() {
+        return None;
+    }
+    let body = message.get_base_message();
+    let (latitude, longitude, name, address, thumbnail) =
+        if let Some(location) = body.location_message.as_option() {
+            (
+                location.degrees_latitude?,
+                location.degrees_longitude?,
+                location.name.as_deref().unwrap_or_default(),
+                location.address.as_deref().unwrap_or_default(),
+                location.jpeg_thumbnail.as_deref(),
+            )
+        } else {
+            let location = body.live_location_message.as_option()?;
+            (
+                location.degrees_latitude?,
+                location.degrees_longitude?,
+                "",
+                "",
+                location.jpeg_thumbnail.as_deref(),
+            )
+        };
+    if !(-90.0..=90.0).contains(&latitude) || !(-180.0..=180.0).contains(&longitude) {
+        return None;
+    }
+    Some(SharedLocation {
+        latitude,
+        longitude,
+        name: name.trim().chars().take(120).collect(),
+        address: address.trim().chars().take(180).collect(),
+        thumbnail: thumbnail
+            .filter(|bytes| bytes.len() <= 128 * 1024 && bytes.starts_with(&[0xff, 0xd8, 0xff]))
+            .map(|bytes| STANDARD.encode(bytes))
+            .unwrap_or_default(),
+    })
+}
+
+fn contact_card(contact: &wa::message::ContactMessage) -> Option<SharedContact> {
+    let vcard = contact
+        .vcard
+        .as_deref()
+        .unwrap_or_default()
+        .replace("\r\n ", "")
+        .replace("\r\n\t", "")
+        .replace("\n ", "")
+        .replace("\n\t", "");
+    let mut name = contact
+        .display_name
+        .as_deref()
+        .unwrap_or_default()
+        .trim()
+        .to_owned();
+    let mut phone = String::new();
+    let mut number = String::new();
+    for line in vcard.lines() {
+        let Some((header, value)) = line.split_once(':') else {
+            continue;
+        };
+        let mut fields = header.split(';');
+        let key = fields
+            .next()
+            .unwrap_or_default()
+            .rsplit('.')
+            .next()
+            .unwrap_or_default();
+        if key.eq_ignore_ascii_case("FN") && name.is_empty() {
+            name = value
+                .replace("\\,", ",")
+                .replace("\\;", ";")
+                .replace("\\\\", "\\");
+        } else if key.eq_ignore_ascii_case("TEL") {
+            let value = value.trim();
+            let value = value.strip_prefix("tel:").unwrap_or(value);
+            let wa_number = fields
+                .filter_map(|field| field.split_once('='))
+                .find(|(key, _)| key.eq_ignore_ascii_case("waid"))
+                .map(|(_, value)| value.trim_matches('"'));
+            let international = wa_number
+                .or_else(|| value.strip_prefix('+'))
+                .unwrap_or_default();
+            let digits: String = international.chars().filter(char::is_ascii_digit).collect();
+            if number.is_empty() && (7..=15).contains(&digits.len()) {
+                number = digits;
+                phone = value.chars().take(45).collect();
+            } else if phone.is_empty() {
+                phone = value.chars().take(45).collect();
+            }
+        }
+    }
+    if name.is_empty() && phone.is_empty() {
+        return None;
+    }
+    Some(SharedContact {
+        name: name.chars().take(120).collect(),
+        phone,
+        number,
+    })
+}
+
+fn chat_contacts(message: &wa::Message) -> Vec<SharedContact> {
+    if message.is_ephemeral() || message.is_view_once() {
+        return Vec::new();
+    }
+    let body = message.get_base_message();
+    if let Some(contact) = body.contact_message.as_option() {
+        contact_card(contact).into_iter().collect()
+    } else if let Some(list) = body.contacts_array_message.as_option() {
+        list.contacts.iter().filter_map(contact_card).collect()
+    } else {
+        Vec::new()
+    }
+}
+
+fn poll_creation(body: &wa::Message) -> Option<&wa::message::PollCreationMessage> {
+    body.poll_creation_message
+        .as_option()
+        .or(body.poll_creation_message_v2.as_option())
+        .or(body.poll_creation_message_v3.as_option())
+        .or(body.poll_creation_message_v5.as_option())
+        .or(body.poll_creation_message_v6.as_option())
+        .or_else(|| {
+            poll_creation(
+                body.poll_creation_message_v4
+                    .as_option()?
+                    .message
+                    .as_option()?,
+            )
+        })
+}
+
+fn chat_poll(message: &wa::Message) -> Option<SharedPoll> {
+    if message.is_ephemeral() || message.is_view_once() {
+        return None;
+    }
+    let poll = poll_creation(message.get_base_message())?;
+    let title = poll.name.as_deref()?.trim();
+    let options = poll
+        .options
+        .iter()
+        .filter_map(|option| option.option_name.clone())
+        .filter(|name| !name.is_empty())
+        .collect::<Vec<_>>();
+    if title.is_empty() || options.is_empty() {
+        return None;
+    }
+    Some(SharedPoll {
+        title: title.to_owned(),
+        options,
+        multiple: poll.selectable_options_count != Some(1),
+    })
 }
 
 fn chat_image(message: &wa::Message) -> Option<wa::message::ImageMessage> {
@@ -2421,6 +2609,9 @@ async fn run(
                     quote: quoted_text(&ctx.message),
                     image: chat_image(&ctx.message),
                     video: chat_video(&ctx.message),
+                    location: chat_location(&ctx.message),
+                    contacts: chat_contacts(&ctx.message),
+                    poll: chat_poll(&ctx.message),
                     outgoing: source.is_from_me,
                     delivery: i64::from(source.is_from_me),
                     timestamp: ctx.info.timestamp.timestamp(),
@@ -2634,6 +2825,9 @@ async fn run(
                         quote: quoted_text(&sent.message),
                         image: descriptor,
                         video,
+                        location: chat_location(&sent.message),
+                        contacts: chat_contacts(&sent.message),
+                        poll: chat_poll(&sent.message),
                         video_path,
                         image_path,
                         outgoing: true,
