@@ -1,15 +1,21 @@
-function twoDigits(value: number): string {
-  return value.toString().padStart(2, '0');
-}
+import { intl } from '@kit.LocalizationKit';
 
-export function messageClock(timestamp: number): string {
+const clocks: Map<string, intl.DateTimeFormat> = new Map();
+const dates: Map<string, intl.DateTimeFormat> = new Map();
+
+export function messageClock(timestamp: number, locale: string): string {
   if (timestamp <= 0) {
     return '';
   }
-  const date = new Date(timestamp * 1000);
-  return twoDigits(date.getHours()) + ':' + twoDigits(date.getMinutes());
+  let format = clocks.get(locale);
+  if (format === undefined) {
+    format = new intl.DateTimeFormat(locale, { hour: 'numeric', minute: '2-digit' });
+    clocks.set(locale, format);
+  }
+  return format.format(new Date(timestamp * 1000));
 }
 
+// Keep day grouping independent of the displayed language.
 export function messageDay(timestamp: number): string {
   if (timestamp <= 0) {
     return '';
@@ -23,11 +29,21 @@ export function messageDay(timestamp: number): string {
   if (date.toDateString() === yesterday.toDateString()) {
     return '昨天';
   }
-  const year = date.getFullYear() === today.getFullYear() ? '' : date.getFullYear().toString() + '年';
-  return year + (date.getMonth() + 1).toString() + '月' + date.getDate().toString() + '日';
+  return date.toDateString();
 }
 
-export function conversationTime(timestamp: number): string {
-  const day = messageDay(timestamp);
-  return day === '今天' ? messageClock(timestamp) : day;
+export function displayMessageDate(timestamp: number, locale: string): string {
+  if (timestamp <= 0) {
+    return '';
+  }
+  const date = new Date(timestamp * 1000);
+  const includeYear = date.getFullYear() !== new Date().getFullYear();
+  const key = locale + (includeYear ? '/year' : '');
+  let format = dates.get(key);
+  if (format === undefined) {
+    format = new intl.DateTimeFormat(locale,
+      { month: 'short', day: 'numeric', year: includeYear ? 'numeric' : undefined });
+    dates.set(key, format);
+  }
+  return format.format(date);
 }

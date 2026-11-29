@@ -2,8 +2,8 @@
 
 use super::recent::{CachedHistory, ContactName, GroupDelivery};
 use super::{
-    GroupInfo, GroupMember, Message, RecentChat, edit_payload, message_preview, quoted_text,
-    supported_chat,
+    GroupInfo, GroupMember, Message, RecentChat, chat_image, edit_payload, message_preview,
+    quoted_text, supported_chat,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use whatsapp_rust::prelude::{Jid, wa};
@@ -95,6 +95,17 @@ impl RecentHistory {
             };
             let sent_at = info.message_timestamp.unwrap_or(0);
             timestamp = timestamp.max(sent_at);
+            if !jid.is_group()
+                && !key.from_me.unwrap_or_default()
+                && let Some(name) = info
+                    .push_name
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|name| !name.is_empty())
+                && peer_name.as_ref().is_none_or(|(at, _)| sent_at > *at)
+            {
+                peer_name = Some((sent_at, name.to_owned()));
+            }
             // The preview does not yet implement expiration or view-once semantics.
             if info.ephemeral_duration.is_some_and(|duration| duration > 0)
                 || conversation
@@ -133,17 +144,6 @@ impl RecentHistory {
             } else {
                 0
             };
-            if !jid.is_group()
-                && key.from_me == Some(false)
-                && let Some(name) = info
-                    .push_name
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|name| !name.is_empty())
-                && peer_name.as_ref().is_none_or(|(at, _)| sent_at > *at)
-            {
-                peer_name = Some((sent_at, name.to_owned()));
-            }
             let mut delivery: i64 = match info.status {
                 Some(wa::web_message_info::Status::READ | wa::web_message_info::Status::PLAYED) => {
                     3
@@ -204,6 +204,7 @@ impl RecentHistory {
                 },
                 text,
                 quote: quoted_text(content),
+                image: chat_image(content),
                 edited_at,
                 outgoing: key.from_me.unwrap_or(false),
                 delivery,
@@ -351,28 +352,11 @@ impl RecentHistory {
                 receipt.member.clone_from(phone);
             }
         }
-        let lid_by_phone: BTreeMap<&String, &String> = self
-            .phone_by_lid
-            .iter()
-            .map(|(lid, phone)| (phone, lid))
-            .collect();
-        let alternate_names = self
-            .batch
-            .names
-            .iter()
-            .filter_map(|entry| {
-                let pair = self
-                    .phone_by_lid
-                    .get(&entry.id)
-                    .or_else(|| lid_by_phone.get(&entry.id).copied())?;
-                Some(ContactName {
-                    id: pair.clone(),
-                    name: entry.name.clone(),
-                    saved: entry.saved,
-                })
-            })
-            .collect::<Vec<_>>();
-        self.batch.names.extend(alternate_names);
+        self.batch.addresses.extend(
+            self.phone_by_lid
+                .iter()
+                .map(|(lid, phone)| (phone.clone(), lid.clone())),
+        );
         self.reached_end = std::mem::take(&mut self.reached_end)
             .into_iter()
             .map(|entry| aliases.get(&entry).cloned().unwrap_or(entry))

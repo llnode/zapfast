@@ -19,12 +19,14 @@ export default class EntryAbility extends UIAbility {
 
   onWindowStageDestroy(): void {
     this.mainWindow?.off('avoidAreaChange');
+    this.mainWindow?.off('keyboardHeightChange');
     this.mainWindow = undefined;
   }
 
   private async loadWindow(stage: window.WindowStage): Promise<void> {
     AppStorage.setOrCreate('whatsaqqTopInset', 0);
     AppStorage.setOrCreate('whatsaqqBottomInset', 0);
+    AppStorage.setOrCreate('whatsaqqKeyboardHeight', 0);
     try {
       const mainWindow = await stage.getMainWindow();
       await mainWindow.setWindowSystemBarProperties({
@@ -35,6 +37,9 @@ export default class EntryAbility extends UIAbility {
       this.mainWindow = mainWindow;
       this.updateInsets(mainWindow);
       mainWindow.on('avoidAreaChange', () => this.updateInsets(mainWindow));
+      mainWindow.on('keyboardHeightChange', (height: number) => {
+        AppStorage.setOrCreate('whatsaqqKeyboardHeight', Math.max(0, height));
+      });
     } catch (_) {
       hilog.warn(0x0000, 'WhatsAqq', 'Could not configure the immersive window');
     }

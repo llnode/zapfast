@@ -2,7 +2,7 @@
 
 use serde::Deserialize;
 use whatsapp_rust::client::Client;
-use whatsapp_rust::media::{DocumentOptions, document_message};
+use whatsapp_rust::media::{DocumentOptions, VideoOptions, document_message, video_message};
 use whatsapp_rust::prelude::{Jid, MessageField, wa};
 use whatsapp_rust::upload::UploadOptions;
 use whatsapp_rust::wacore::download::MediaType;
@@ -13,6 +13,18 @@ use whatsapp_rust::{EventCreationParams, SendResult};
 pub(super) enum Attachment {
     Document {
         name: String,
+    },
+    Video {
+        caption: String,
+        duration: u32,
+        #[serde(default)]
+        width: u32,
+        #[serde(default)]
+        height: u32,
+        #[serde(default)]
+        thumbnail: Vec<u8>,
+        #[serde(default)]
+        reply: Option<super::ReplyTarget>,
     },
     Location {
         latitude: f64,
@@ -34,6 +46,13 @@ pub(super) enum Attachment {
 }
 
 impl Attachment {
+    pub fn take_reply(&mut self) -> Option<super::ReplyTarget> {
+        match self {
+            Self::Video { reply, .. } => reply.take(),
+            _ => None,
+        }
+    }
+
     pub fn valid(&self, bytes: usize) -> bool {
         match self {
             Self::Document { name } => {
@@ -41,6 +60,13 @@ impl Attachment {
                     && !name.trim().is_empty()
                     && name.chars().count() <= 255
                     && !name.contains(['/', '\\', '\0', '\r', '\n'])
+            }
+            Self::Video {
+                caption, thumbnail, ..
+            } => {
+                (1..=64 * 1024 * 1024).contains(&bytes)
+                    && caption.len() <= super::MAX_TEXT_BYTES
+                    && thumbnail.len() <= 16_384
             }
             Self::Location {
                 latitude,
@@ -68,7 +94,13 @@ impl Attachment {
         }
     }
 
-    pub async fn send(self, client: &Client, chat: Jid, data: Vec<u8>) -> Option<SendResult> {
+    pub async fn send(
+        self,
+        client: &Client,
+        chat: Jid,
+        data: Vec<u8>,
+        quoted: Option<wa::ContextInfo>,
+    ) -> Option<SendResult> {
         let mut message = wa::Message::default();
         match self {
             Self::Document { name } => {
@@ -77,6 +109,34 @@ impl Attachment {
                     .await
                     .ok()?;
                 message = document_message(upload, DocumentOptions::default().with_file_name(name));
+            }
+            Self::Video {
+                caption,
+                duration,
+                width,
+                height,
+                thumbnail,
+                ..
+            } => {
+                let upload = client
+                    .upload(data, MediaType::Video, UploadOptions::default())
+                    .await
+                    .ok()?;
+                let mut options = VideoOptions::default().with_caption(caption);
+                if duration > 0 {
+                    options = options.with_duration_seconds(duration);
+                }
+                if !thumbnail.is_empty() {
+                    options = options.with_jpeg_thumbnail(thumbnail);
+                }
+                if let Some(context) = quoted {
+                    options = options.with_context_info(Box::new(context));
+                }
+                message = video_message(upload, options);
+                if let Some(video) = message.video_message.as_option_mut() {
+                    video.width = (width > 0).then_some(width);
+                    video.height = (height > 0).then_some(height);
+                }
             }
             Self::Location {
                 latitude,

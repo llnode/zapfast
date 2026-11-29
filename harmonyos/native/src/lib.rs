@@ -16,6 +16,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{CStr, CString, c_char};
 use std::fmt::Write;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Once};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::sync::mpsc;
@@ -58,6 +59,12 @@ struct Message {
     reaction: String,
     #[serde(default)]
     edited_at: i64,
+    #[serde(skip)]
+    image: Option<wa::message::ImageMessage>,
+    #[serde(default)]
+    has_image: bool,
+    #[serde(default)]
+    image_path: String,
 }
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -255,6 +262,17 @@ fn message_preview(message: &wa::Message) -> Option<String> {
             None => format!("[{label}]"),
         },
     )
+}
+
+fn chat_image(message: &wa::Message) -> Option<wa::message::ImageMessage> {
+    if message.is_view_once() || message.is_ephemeral() {
+        return None;
+    }
+    message
+        .get_base_message()
+        .image_message
+        .as_option()
+        .cloned()
 }
 
 fn edit_payload(message: &wa::Message) -> Option<(&wa::MessageKey, &wa::Message)> {
@@ -463,7 +481,10 @@ async fn load_chat(archive: ArchiveHandle, chat: String, older: bool) -> Option<
                 .iter()
                 .rev()
                 .take(PHONE_BATCH as usize)
-                .any(|message| message.outgoing && message.delivery < 3);
+                .any(|message| {
+                    (message.outgoing && message.delivery < 3)
+                        || (message.text.starts_with("[图片]") && !message.has_image)
+                });
         let anchor = if refresh_receipts {
             Some(HistoryAnchor {
                 id: String::new(),
@@ -639,6 +660,79 @@ async fn prefetch_missing_history(client: &Arc<Client>, archive: ArchiveHandle) 
     };
     if let Some(anchor) = anchor {
         request_history(client, chat, anchor, true);
+    }
+}
+
+fn contact_address_pair(a: &Jid, b: &Jid) -> Option<(String, String)> {
+    let (phone, lid) = if a.is_pn() && b.is_lid() {
+        (a, b)
+    } else if b.is_pn() && a.is_lid() {
+        (b, a)
+    } else {
+        return None;
+    };
+    Some((phone.to_non_ad_string(), lid.to_non_ad_string()))
+}
+
+async fn cached_contact_pair(client: &Client, jid: &Jid) -> Option<(String, String)> {
+    let pair = client.get_lid_pn_entry(jid).await.ok().flatten()?;
+    Some((
+        format!("{}@s.whatsapp.net", pair.phone_number),
+        format!("{}@lid", pair.lid),
+    ))
+}
+
+async fn recover_contact_names(client: Arc<Client>, archive: ArchiveHandle) {
+    let query_archive = Arc::clone(&archive);
+    let Some((ids, refreshed)) = tokio::task::spawn_blocking(move || {
+        let mut archive = query_archive.lock().ok()?;
+        Some((
+            archive.contact_addresses().ok()?,
+            archive.contact_names_recovered().ok()?,
+        ))
+    })
+    .await
+    .ok()
+    .flatten() else {
+        return;
+    };
+    let mut pairs = BTreeSet::new();
+    for id in ids {
+        if let Ok(jid) = id.parse::<Jid>()
+            && let Some(pair) = cached_contact_pair(&client, &jid).await
+        {
+            pairs.insert(pair);
+        }
+    }
+    if !pairs.is_empty() {
+        record_history(
+            Arc::clone(&archive),
+            CachedHistory {
+                addresses: pairs.into_iter().collect(),
+                ..CachedHistory::default()
+            },
+            None,
+        )
+        .await;
+    }
+    if refreshed || !client.is_logged_in() {
+        return;
+    }
+    let result = tokio::time::timeout(
+        Duration::from_secs(40),
+        client.resync_app_state(
+            [whatsapp_rust::WAPatchName::CriticalUnblockLow],
+            whatsapp_rust::AppStateResyncMode::Snapshot,
+        ),
+    )
+    .await;
+    if matches!(result, Ok(Ok(report)) if report.all_synced()) {
+        let _ = tokio::task::spawn_blocking(move || {
+            if let Ok(mut archive) = archive.lock() {
+                let _ = archive.set_shell_value("contact-names-v1", &true);
+            }
+        })
+        .await;
     }
 }
 
@@ -1011,8 +1105,133 @@ async fn apply_message_action(
     }
 }
 
+fn cache_image(path: std::path::PathBuf, bytes: &[u8]) -> Option<std::path::PathBuf> {
+    std::fs::create_dir_all(path.parent()?).ok()?;
+    let staged = path.with_extension(format!(
+        "{}-{}.partial",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .ok()?
+            .as_nanos()
+    ));
+    let result = std::fs::write(&staged, bytes).and_then(|()| std::fs::rename(&staged, &path));
+    if result.is_err() {
+        let _ = std::fs::remove_file(staged);
+    }
+    result.ok().map(|()| path)
+}
+
+async fn fetch_chat_image(client: &Arc<Client>, archive: ArchiveHandle, action: MessageAction) {
+    if CORE.lock().expect("session state").snapshot.view != action.chat {
+        return;
+    }
+    let original = Arc::clone(&archive);
+    let chat = action.chat.clone();
+    let id = action.id.clone();
+    let author = action.author.clone();
+    let outgoing = action.outgoing;
+    let data = tokio::task::spawn_blocking(move || {
+        original
+            .lock()
+            .ok()?
+            .image_for(&chat, &id, outgoing, &author)
+    })
+    .await
+    .ok()
+    .flatten();
+    let Some((image, path)) = data else {
+        return;
+    };
+    let asset = if path.is_file() {
+        Some(path)
+    } else {
+        const MAX_IMAGE: u64 = 24 * 1024 * 1024;
+        let limits = whatsapp_rust::download::DownloadLimits::new(MAX_IMAGE + 4096, MAX_IMAGE);
+        let bytes = tokio::time::timeout(Duration::from_secs(12), client.download(&image, limits))
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .filter(|bytes| !bytes.is_empty())
+            .or_else(|| {
+                image
+                    .jpeg_thumbnail
+                    .as_ref()
+                    .filter(|thumb| !thumb.is_empty())
+                    .map(|thumb| thumb.to_vec())
+            });
+        let Some(bytes) = bytes else {
+            return;
+        };
+        tokio::task::spawn_blocking(move || cache_image(path, &bytes))
+            .await
+            .ok()
+            .flatten()
+    };
+    if let Some(path) = asset {
+        let _ = tokio::task::spawn_blocking(move || {
+            let mut archive = archive.lock().expect("recent archive");
+            let Some(path) = path.to_str() else {
+                return;
+            };
+            if archive
+                .set_image_path(
+                    &action.chat,
+                    &action.id,
+                    action.outgoing,
+                    &action.author,
+                    path,
+                )
+                .is_ok()
+            {
+                let _ = read_view(&mut archive);
+            }
+        })
+        .await;
+    }
+}
+
 async fn shell_action(client: &Arc<Client>, archive: ArchiveHandle, kind: String, value: String) {
     match kind.as_str() {
+        "fetch-image" | "image-history" => {
+            let Ok(action) = serde_json::from_str::<MessageAction>(&value) else {
+                return;
+            };
+            let client = Arc::clone(client);
+            tokio::spawn(async move {
+                if kind == "fetch-image" {
+                    fetch_chat_image(&client, archive, action).await;
+                } else {
+                    let original = tokio::task::spawn_blocking(move || {
+                        archive
+                            .lock()
+                            .ok()?
+                            .message_for_reply(
+                                &action.chat,
+                                &action.id,
+                                &action.author,
+                                action.outgoing,
+                            )
+                            .ok()?
+                    })
+                    .await
+                    .ok()
+                    .flatten();
+                    if let Some(message) = original {
+                        request_history(
+                            &client,
+                            message.chat,
+                            HistoryAnchor {
+                                id: String::new(),
+                                outgoing: false,
+                                timestamp: message.timestamp.saturating_add(1),
+                            },
+                            false,
+                        );
+                    }
+                }
+            });
+        }
         "channels" | "communities" => shell::refresh_directory(client, kind == "channels"),
         "contacts" => {
             let _ = tokio::task::spawn_blocking(move || {
@@ -1410,6 +1629,8 @@ async fn run(
     let inbound_archive = Arc::clone(&archive);
     let metadata_archive = Arc::clone(&archive);
     let shell_archive = Arc::clone(&archive);
+    let contact_archive = Arc::clone(&archive);
+    let contacts_recovered = Arc::new(AtomicBool::new(false));
     let mut builder = Bot::builder()
         .with_backend(database.store(1))
         .with_device_props(full_history_device_props())
@@ -1425,74 +1646,83 @@ async fn run(
                 EventKind::PairingCodeError,
                 EventKind::PairingQrCodesExhausted,
             ],
-            move |event, client| async move {
-                let logged_out = matches!(&*event, Event::LoggedOut(_));
-                update(|snapshot| {
-                    if snapshot.status == "stopping" && !matches!(&*event, Event::LoggedOut(_)) {
-                        return;
-                    }
-                    match &*event {
-                        Event::Connected(_) if client.is_logged_in() => {
-                            snapshot.set_status("online");
-                            snapshot.local_ready = true;
-                            publish_account(snapshot, &client);
-                        }
-                        Event::SelfPushNameUpdated(event) => {
-                            snapshot.account_name.clone_from(&event.new_name);
-                        }
-                        Event::Disconnected(_)
-                            if !client.is_logged_in() && snapshot.status != "unlinked" =>
+            move |event, client| {
+                let contact_archive = Arc::clone(&contact_archive);
+                let contacts_recovered = Arc::clone(&contacts_recovered);
+                async move {
+                    let logged_out = matches!(&*event, Event::LoggedOut(_));
+                    let connected = matches!(&*event, Event::Connected(_)) && client.is_logged_in();
+                    update(|snapshot| {
+                        if snapshot.status == "stopping" && !matches!(&*event, Event::LoggedOut(_))
                         {
-                            snapshot.set_status("reconnecting");
+                            return;
                         }
-                        Event::LoggedOut(_) => {
-                            snapshot.set_status("unlinked");
-                            snapshot.local_ready = false;
-                            snapshot.messages.clear();
-                            snapshot.chats.clear();
-                            snapshot.view.clear();
-                            snapshot.more_local = false;
-                            snapshot.history_status = "idle";
-                            snapshot.history_backfill = 0;
-                            snapshot.avatars.clear();
-                            snapshot.account_name.clear();
-                            snapshot.account_phone.clear();
-                            snapshot.account_lid.clear();
-                            snapshot.shell = ShellSnapshot::new();
-                            snapshot.group_info = None;
-                            snapshot.group_info_failed = false;
+                        match &*event {
+                            Event::Connected(_) if client.is_logged_in() => {
+                                snapshot.set_status("online");
+                                snapshot.local_ready = true;
+                                publish_account(snapshot, &client);
+                            }
+                            Event::SelfPushNameUpdated(event) => {
+                                snapshot.account_name.clone_from(&event.new_name);
+                            }
+                            Event::Disconnected(_)
+                                if !client.is_logged_in() && snapshot.status != "unlinked" =>
+                            {
+                                snapshot.set_status("reconnecting");
+                            }
+                            Event::LoggedOut(_) => {
+                                snapshot.set_status("unlinked");
+                                snapshot.local_ready = false;
+                                snapshot.messages.clear();
+                                snapshot.chats.clear();
+                                snapshot.view.clear();
+                                snapshot.more_local = false;
+                                snapshot.history_status = "idle";
+                                snapshot.history_backfill = 0;
+                                snapshot.avatars.clear();
+                                snapshot.account_name.clear();
+                                snapshot.account_phone.clear();
+                                snapshot.account_lid.clear();
+                                snapshot.shell = ShellSnapshot::new();
+                                snapshot.group_info = None;
+                                snapshot.group_info_failed = false;
+                            }
+                            Event::PairingQrCode(qr) if !client.is_logged_in() => {
+                                snapshot.status = "pairing";
+                                snapshot.local_ready = false;
+                                snapshot.qr.clone_from(&qr.code);
+                            }
+                            Event::PairingCode(code) if !client.is_logged_in() => {
+                                snapshot.status = "pairing";
+                                snapshot.code.clone_from(&code.code);
+                                snapshot.expires_at = now() + code.timeout.as_secs() as i64;
+                            }
+                            Event::PairingCodeRefresh(_) if !client.is_logged_in() => {
+                                snapshot.code.clear();
+                                snapshot.expires_at = 0;
+                            }
+                            Event::PairingCodeError(_) if !client.is_logged_in() => {
+                                snapshot.pairing_error = true
+                            }
+                            Event::PairingQrCodesExhausted(_) if !client.is_logged_in() => {
+                                snapshot.qr.clear()
+                            }
+                            _ => {}
                         }
-                        Event::PairingQrCode(qr) if !client.is_logged_in() => {
-                            snapshot.status = "pairing";
-                            snapshot.local_ready = false;
-                            snapshot.qr.clone_from(&qr.code);
-                        }
-                        Event::PairingCode(code) if !client.is_logged_in() => {
-                            snapshot.status = "pairing";
-                            snapshot.code.clone_from(&code.code);
-                            snapshot.expires_at = now() + code.timeout.as_secs() as i64;
-                        }
-                        Event::PairingCodeRefresh(_) if !client.is_logged_in() => {
-                            snapshot.code.clear();
-                            snapshot.expires_at = 0;
-                        }
-                        Event::PairingCodeError(_) if !client.is_logged_in() => {
-                            snapshot.pairing_error = true
-                        }
-                        Event::PairingQrCodesExhausted(_) if !client.is_logged_in() => {
-                            snapshot.qr.clear()
-                        }
-                        _ => {}
+                    });
+                    if connected && !contacts_recovered.swap(true, Ordering::AcqRel) {
+                        tokio::spawn(recover_contact_names(Arc::clone(&client), contact_archive));
                     }
-                });
-                if logged_out {
-                    {
-                        let mut core = CORE.lock().expect("session state");
-                        core.pending_history.clear();
-                        core.prefetched_chats.clear();
-                        core.background_history.clear();
-                        core.group_requests.clear();
-                        core.avatar_pending.clear();
+                    if logged_out {
+                        {
+                            let mut core = CORE.lock().expect("session state");
+                            core.pending_history.clear();
+                            core.prefetched_chats.clear();
+                            core.background_history.clear();
+                            core.group_requests.clear();
+                            core.avatar_pending.clear();
+                        }
                     }
                 }
             },
@@ -1559,32 +1789,42 @@ async fn run(
                 async move {
                     match &*event {
                         Event::ContactUpdate(update) => {
-                            let Some(name) = update
-                                .action
-                                .full_name
-                                .as_ref()
-                                .filter(|name| !name.trim().is_empty())
-                                .or(update
-                                    .action
-                                    .first_name
-                                    .as_ref()
-                                    .filter(|name| !name.trim().is_empty()))
-                            else {
-                                return;
+                            let action = &update.action;
+                            let phone = action
+                                .pn_jid
+                                .as_deref()
+                                .and_then(|value| value.parse::<Jid>().ok());
+                            let lid = action
+                                .lid_jid
+                                .as_deref()
+                                .and_then(|value| value.parse::<Jid>().ok());
+                            let pair = contact_address_pair(
+                                phone.as_ref().unwrap_or(&update.jid),
+                                lid.as_ref().unwrap_or(&update.jid),
+                            );
+                            let pair = match pair {
+                                Some(pair) => Some(pair),
+                                None => cached_contact_pair(&client, &update.jid).await,
                             };
-                            let forms = address_forms(&client, &update.jid).await;
-                            let names = forms
+                            let name = [action.full_name.as_deref(), action.first_name.as_deref()]
                                 .into_iter()
-                                .map(|id| ContactName {
-                                    id,
-                                    name: name.clone(),
+                                .flatten()
+                                .map(str::trim)
+                                .find(|name| !name.is_empty())
+                                .map(str::to_owned);
+                            let names = name
+                                .map(|name| ContactName {
+                                    id: update.jid.to_non_ad_string(),
+                                    name,
                                     saved: true,
                                 })
+                                .into_iter()
                                 .collect();
                             record_history(
                                 archive,
                                 CachedHistory {
                                     names,
+                                    addresses: pair.into_iter().collect(),
                                     ..CachedHistory::default()
                                 },
                                 None,
@@ -1884,6 +2124,28 @@ async fn run(
                     .await;
                     return;
                 }
+                let alternate = if source.is_from_me {
+                    source.recipient_alt.as_ref()
+                } else {
+                    source.sender_alt.as_ref()
+                };
+                let peer = if source.is_group {
+                    &source.sender
+                } else {
+                    &source.chat
+                };
+                let addresses = alternate
+                    .and_then(|alternate| contact_address_pair(peer, alternate))
+                    .into_iter()
+                    .collect();
+                let names = (!source.is_from_me && !ctx.info.push_name.trim().is_empty())
+                    .then(|| ContactName {
+                        id: peer.to_non_ad_string(),
+                        name: ctx.info.push_name.trim().to_owned(),
+                        saved: false,
+                    })
+                    .into_iter()
+                    .collect();
                 let Some(text) = message_preview(&ctx.message) else {
                     return;
                 };
@@ -1907,6 +2169,7 @@ async fn run(
                     },
                     text,
                     quote: quoted_text(&ctx.message),
+                    image: chat_image(&ctx.message),
                     outgoing: source.is_from_me,
                     delivery: i64::from(source.is_from_me),
                     timestamp: ctx.info.timestamp.timestamp(),
@@ -1914,21 +2177,12 @@ async fn run(
                 };
                 let count_new_incoming =
                     CORE.lock().expect("session state").snapshot.view != message.chat;
-                let names = (!message.outgoing
-                    && !source.chat.is_group()
-                    && !message.sender.trim().is_empty())
-                .then(|| ContactName {
-                    id: message.chat.clone(),
-                    name: message.sender.trim().to_owned(),
-                    saved: false,
-                })
-                .into_iter()
-                .collect();
                 record_history(
                     archive,
                     CachedHistory {
                         count_new_incoming,
                         names,
+                        addresses,
                         calls,
                         messages: vec![message],
                         ..CachedHistory::default()
@@ -2055,14 +2309,17 @@ async fn run(
                     context.quoted_message = whatsapp_rust::prelude::MessageField::some(wa::Message::text(original.text));
                     Some(context)
                 } else { None };
+                let mut sent_image_bytes = None;
                 let sent = if let Some(attachment) = attachment {
-                    attachment.send(&client, chat, image.unwrap_or_default()).await
+                    attachment.send(&client, chat, image.unwrap_or_default(), quoted).await
                 } else if let Some(bytes) = image {
                     use whatsapp_rust::media::{ImageOptions, image_message};
                     use whatsapp_rust::upload::UploadOptions;
                     use whatsapp_rust::wacore::download::MediaType;
-                    match client.upload(bytes, MediaType::Image, UploadOptions::default()).await {
+                    let upload = client.upload(bytes.clone(), MediaType::Image, UploadOptions::default()).await;
+                    match upload {
                         Ok(upload) => {
+                            sent_image_bytes = Some(bytes);
                             let mut options = if text.is_empty() { ImageOptions::default() }
                                 else { ImageOptions::default().with_caption(text.clone()) };
                             if let Some(context) = quoted {
@@ -2082,11 +2339,24 @@ async fn run(
                 };
                 let failed = sent.is_none();
                 if let Some(sent) = sent {
+                    let descriptor = chat_image(&sent.message);
+                    let image_path = if let (Some(image), Some(bytes)) = (&descriptor, sent_image_bytes) {
+                        let archive = Arc::clone(&archive);
+                        let image = image.clone();
+                        tokio::task::spawn_blocking(move || {
+                            let path = archive.lock().ok()?.image_cache_path(&image, &bytes);
+                            cache_image(path, &bytes)?.into_os_string().into_string().ok()
+                        }).await.ok().flatten().unwrap_or_default()
+                    } else {
+                        String::new()
+                    };
                     let message = Message {
                         id: sent.message_id.to_string(),
                         chat: address,
                         text: message_preview(&sent.message).unwrap_or(text),
                         quote: quoted_text(&sent.message),
+                        image: descriptor,
+                        image_path,
                         outgoing: true,
                         delivery: 1,
                         timestamp: now(),
@@ -2300,7 +2570,7 @@ pub unsafe extern "C" fn wa_send_attachment(
     ) else {
         return false;
     };
-    let Ok(attachment) = serde_json::from_str::<attachment::Attachment>(payload) else {
+    let Ok(mut attachment) = serde_json::from_str::<attachment::Attachment>(payload) else {
         return false;
     };
     if !attachment.valid(length) {
@@ -2308,7 +2578,8 @@ pub unsafe extern "C" fn wa_send_attachment(
     }
     // SAFETY: Non-empty input was validated and is readable for the stated length.
     let data = (length > 0).then(|| unsafe { std::slice::from_raw_parts(data, length) }.to_vec());
-    enqueue_send(chat, "", data, None, Some(attachment))
+    let reply = attachment.take_reply();
+    enqueue_send(chat, "", data, reply, Some(attachment))
 }
 
 fn enqueue_send(

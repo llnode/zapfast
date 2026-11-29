@@ -1,5 +1,7 @@
 //! Encrypted chat summaries and independently pageable messages.
 
+use whatsapp_rust::waproto::buffa::Message as _;
+
 use super::shell::{Call, ChatList};
 use super::{GroupInfo, Message, RecentChat, unlock_cipher};
 use diesel::connection::SimpleConnection;
@@ -23,6 +25,8 @@ pub(super) struct CachedHistory {
     pub chats: Vec<RecentChat>,
     #[serde(skip)]
     pub names: Vec<ContactName>,
+    #[serde(skip)]
+    pub addresses: Vec<(String, String)>,
     #[serde(skip)]
     pub group_delivery: Vec<GroupDelivery>,
     #[serde(skip)]
@@ -75,6 +79,10 @@ struct MessageRow {
     edited_text: String,
     #[diesel(sql_type = BigInt)]
     edited_at: i64,
+    #[diesel(sql_type = BigInt)]
+    has_image: i64,
+    #[diesel(sql_type = Text)]
+    image_path: String,
 }
 
 #[derive(diesel::QueryableByName)]
@@ -105,6 +113,7 @@ pub(super) struct ChatSummary {
 
 pub(super) struct RecentArchive {
     connection: SqliteConnection,
+    image_dir: std::path::PathBuf,
 }
 
 impl RecentArchive {
@@ -150,6 +159,11 @@ impl RecentArchive {
                  chat TEXT NOT NULL, id TEXT NOT NULL, outgoing INTEGER NOT NULL, author TEXT NOT NULL,
                  PRIMARY KEY (chat, id, outgoing, author)
              );
+             CREATE TABLE IF NOT EXISTS whatsaqq_images (
+                 chat TEXT NOT NULL, id TEXT NOT NULL, outgoing INTEGER NOT NULL, author TEXT NOT NULL,
+                 payload BLOB NOT NULL, path TEXT NOT NULL DEFAULT '',
+                 PRIMARY KEY (chat, id, outgoing, author)
+             );
              CREATE TABLE IF NOT EXISTS whatsaqq_message_edits (
                  chat TEXT NOT NULL, id TEXT NOT NULL, outgoing INTEGER NOT NULL, author TEXT NOT NULL,
                  body TEXT NOT NULL, edited_at INTEGER NOT NULL,
@@ -169,6 +183,10 @@ impl RecentArchive {
                  chat TEXT PRIMARY KEY NOT NULL,
                  payload BLOB NOT NULL,
                  fresh INTEGER NOT NULL
+             );
+             CREATE TABLE IF NOT EXISTS whatsaqq_contact_addresses (
+                 phone TEXT NOT NULL UNIQUE,
+                 lid TEXT PRIMARY KEY NOT NULL
              );
              CREATE TABLE IF NOT EXISTS whatsaqq_contacts (
                  id TEXT PRIMARY KEY NOT NULL,
@@ -192,7 +210,10 @@ impl RecentArchive {
              CREATE INDEX IF NOT EXISTS whatsaqq_message_time
                  ON whatsaqq_messages (chat, timestamp, id, outgoing, author);",
         )?;
-        Ok(Self { connection })
+        Ok(Self {
+            connection,
+            image_dir: Path::new(path).with_file_name("received-images"),
+        })
     }
 
     pub(super) fn migrate(&mut self) -> Result<(), ArchiveError> {
@@ -261,14 +282,26 @@ impl RecentArchive {
             .bind::<BigInt, _>(receipt.stage)
             .execute(connection)?;
         }
+        for (phone, lid) in history.addresses {
+            diesel::sql_query(
+                "INSERT OR REPLACE INTO whatsaqq_contact_addresses (phone, lid) VALUES (?, ?)",
+            )
+            .bind::<Text, _>(&phone)
+            .bind::<Text, _>(&lid)
+            .execute(connection)?;
+        }
         for name in history.names {
+            let label = name.name.trim().trim_start_matches(['~', '～']).trim();
+            if label.is_empty() {
+                continue;
+            }
             diesel::sql_query(
                 "INSERT INTO whatsaqq_contacts (id, name, saved) VALUES (?, ?, ?)
                  ON CONFLICT (id) DO UPDATE SET name = excluded.name, saved = excluded.saved
                  WHERE excluded.saved >= saved",
             )
             .bind::<Text, _>(&name.id)
-            .bind::<Text, _>(&name.name)
+            .bind::<Text, _>(label)
             .bind::<BigInt, _>(i64::from(name.saved))
             .execute(connection)?;
         }
@@ -337,6 +370,24 @@ impl RecentArchive {
             .bind::<BigInt, _>(i64::from(message.outgoing))
             .bind::<Text, _>(author)
             .execute(connection)?;
+            if let Some(image) = &message.image {
+                let encoded = Zeroizing::new(image.encode_to_vec());
+                diesel::sql_query(
+                    "INSERT INTO whatsaqq_images (chat, id, outgoing, author, payload, path)
+                     SELECT ?, ?, ?, ?, ?, ? WHERE EXISTS (
+                         SELECT 1 FROM whatsaqq_messages WHERE chat = ? AND id = ? AND outgoing = ? AND author = ?
+                     )
+                     ON CONFLICT(chat, id, outgoing, author) DO UPDATE SET
+                       payload = excluded.payload, path = COALESCE(NULLIF(excluded.path, ''), whatsaqq_images.path)",
+                )
+                .bind::<Text, _>(&message.chat).bind::<Text, _>(&message.id)
+                .bind::<BigInt, _>(i64::from(message.outgoing)).bind::<Text, _>(author)
+                .bind::<Binary, _>(encoded.as_slice())
+                .bind::<Text, _>(&message.image_path)
+                .bind::<Text, _>(&message.chat).bind::<Text, _>(&message.id)
+                .bind::<BigInt, _>(i64::from(message.outgoing)).bind::<Text, _>(author)
+                .execute(connection)?;
+            }
             if inserted > 0 && history.count_new_incoming && !message.outgoing {
                 diesel::sql_query(
                     "INSERT INTO whatsaqq_unread VALUES (?, 1, ?)
@@ -425,18 +476,30 @@ impl RecentArchive {
             #[diesel(sql_type = Text)]
             name: String,
         }
-        Ok(
-            diesel::sql_query("SELECT name FROM whatsaqq_contacts WHERE id = ?")
-                .bind::<Text, _>(id)
-                .get_result::<Name>(&mut self.connection)
-                .optional()?
-                .map(|row| row.name),
+        Ok(diesel::sql_query(
+            "SELECT name FROM whatsaqq_contacts
+                 WHERE name <> '' AND id IN (
+                    SELECT ? UNION SELECT lid FROM whatsaqq_contact_addresses WHERE phone = ?
+                    UNION SELECT phone FROM whatsaqq_contact_addresses WHERE lid = ?
+                 ) ORDER BY saved DESC, id = ? DESC LIMIT 1",
         )
+        .bind::<Text, _>(id)
+        .bind::<Text, _>(id)
+        .bind::<Text, _>(id)
+        .bind::<Text, _>(id)
+        .get_result::<Name>(&mut self.connection)
+        .optional()?
+        .map(|row| row.name))
     }
 
     pub(super) fn chats(&mut self) -> Result<Vec<ChatSummary>, ArchiveError> {
         Ok(diesel::sql_query(
-            "SELECT c.id, COALESCE(NULLIF(n.name, ''), c.title) AS title, c.timestamp,
+            "SELECT c.id,
+                COALESCE(
+                  CASE WHEN n.saved = 1 THEN NULLIF(n.name, '') END,
+                  CASE WHEN alt.saved = 1 THEN NULLIF(alt.name, '') END,
+                  NULLIF(n.name, ''), NULLIF(alt.name, ''), c.title
+                ) AS title, c.timestamp,
                 COALESCE(SUBSTR(e.body, 1, 160), m.preview, '') AS preview, COALESCE(m.outgoing, 0) AS preview_outgoing,
                 COALESCE(d.stage, 0) AS preview_delivery, COALESCE(a.archived, 0) AS archived,
                 COALESCE(u.count, 0) AS unread FROM whatsaqq_conversations c
@@ -450,6 +513,9 @@ impl RecentArchive {
              LEFT JOIN whatsaqq_unread u ON u.chat = c.id
              LEFT JOIN whatsaqq_chat_archive a ON a.chat = c.id
              LEFT JOIN whatsaqq_contacts n ON n.id = c.id
+             LEFT JOIN whatsaqq_contact_addresses pn ON pn.phone = c.id
+             LEFT JOIN whatsaqq_contact_addresses lid ON lid.lid = c.id
+             LEFT JOIN whatsaqq_contacts alt ON alt.id = COALESCE(pn.lid, lid.phone)
              ORDER BY c.timestamp DESC, c.id",
         )
         .load(&mut self.connection)?)
@@ -596,6 +662,12 @@ impl RecentArchive {
                 .bind::<BigInt, _>(i64::from(message.outgoing))
                 .bind::<Text, _>(author)
                 .execute(connection)?;
+            diesel::sql_query("DELETE FROM whatsaqq_images WHERE chat = ? AND id = ? AND outgoing = ? AND author = ?")
+                .bind::<Text, _>(&message.chat)
+                .bind::<Text, _>(&message.id)
+                .bind::<BigInt, _>(i64::from(message.outgoing))
+                .bind::<Text, _>(author)
+                .execute(connection)?;
             Ok(())
         })
     }
@@ -689,6 +761,23 @@ impl RecentArchive {
         self.shell_value("lists")
     }
 
+    pub(super) fn contact_names_recovered(&mut self) -> Result<bool, ArchiveError> {
+        self.shell_value("contact-names-v1")
+    }
+
+    pub(super) fn contact_addresses(&mut self) -> QueryResult<Vec<String>> {
+        #[derive(diesel::QueryableByName)]
+        struct Address {
+            #[diesel(sql_type = Text)]
+            id: String,
+        }
+        let addresses: Vec<Address> = diesel::sql_query(
+            "SELECT id FROM whatsaqq_conversations UNION SELECT id FROM whatsaqq_contacts",
+        )
+        .load(&mut self.connection)?;
+        Ok(addresses.into_iter().map(|item| item.id).collect())
+    }
+
     pub(super) fn saved_contacts(&mut self) -> QueryResult<Vec<super::shell::DirectoryEntry>> {
         #[derive(diesel::QueryableByName)]
         struct Contact {
@@ -712,26 +801,85 @@ impl RecentArchive {
             .collect())
     }
 
+    pub(super) fn image_for(
+        &mut self,
+        chat: &str,
+        id: &str,
+        outgoing: bool,
+        author: &str,
+    ) -> Option<(super::wa::message::ImageMessage, std::path::PathBuf)> {
+        let row: CacheRow = diesel::sql_query(
+            "SELECT i.payload FROM whatsaqq_images i
+             JOIN whatsaqq_messages m ON m.chat = i.chat AND m.id = i.id
+               AND m.outgoing = i.outgoing AND m.author = i.author
+             WHERE i.chat = ? AND i.id = ? AND i.outgoing = ? AND i.author = ?",
+        )
+        .bind::<Text, _>(chat)
+        .bind::<Text, _>(id)
+        .bind::<BigInt, _>(i64::from(outgoing))
+        .bind::<Text, _>(if outgoing { "" } else { author })
+        .get_result(&mut self.connection)
+        .ok()?;
+        let data = Zeroizing::new(row.payload);
+        let image = super::wa::message::ImageMessage::decode(&mut data.as_slice()).ok()?;
+        let path = self.image_cache_path(&image, data.as_slice());
+        Some((image, path))
+    }
+
+    pub(super) fn image_cache_path(
+        &self,
+        image: &super::wa::message::ImageMessage,
+        fallback: &[u8],
+    ) -> std::path::PathBuf {
+        use sha2::{Digest, Sha256};
+        let digest = Sha256::digest(image.file_sha256.as_deref().unwrap_or(fallback));
+        let name: String = digest.iter().map(|byte| format!("{byte:02x}")).collect();
+        self.image_dir.join(name + ".img")
+    }
+
+    pub(super) fn set_image_path(
+        &mut self,
+        chat: &str,
+        id: &str,
+        outgoing: bool,
+        author: &str,
+        path: &str,
+    ) -> QueryResult<usize> {
+        diesel::sql_query("UPDATE whatsaqq_images SET path = ? WHERE chat = ? AND id = ? AND outgoing = ? AND author = ?")
+            .bind::<Text, _>(path).bind::<Text, _>(chat).bind::<Text, _>(id)
+            .bind::<BigInt, _>(i64::from(outgoing)).bind::<Text, _>(if outgoing { "" } else { author })
+            .execute(&mut self.connection)
+    }
+
     pub(super) fn page(
         &mut self,
         chat: &str,
         limit: i64,
     ) -> Result<(Vec<Message>, bool), ArchiveError> {
         let rows: Vec<MessageRow> = diesel::sql_query(
-            "SELECT m.payload, COALESCE(d.stage, 0) AS delivery, COALESCE(n.name, '') AS sender_name,
+            "SELECT m.payload, COALESCE(d.stage, 0) AS delivery,
+               COALESCE(CASE WHEN n.saved = 1 THEN NULLIF(n.name, '') END,
+                 CASE WHEN alt.saved = 1 THEN NULLIF(alt.name, '') END,
+                 NULLIF(n.name, ''), NULLIF(alt.name, ''), '') AS sender_name,
                (SELECT COUNT(*) FROM whatsaqq_group_delivery g
                 WHERE g.chat = m.chat AND g.id = m.id AND g.stage >= 2 AND m.outgoing = 1) AS group_delivered,
                (SELECT COUNT(*) FROM whatsaqq_group_delivery g
                 WHERE g.chat = m.chat AND g.id = m.id AND g.stage >= 3 AND m.outgoing = 1) AS group_read,
                COALESCE(r.emoji, '') AS reaction,
-               COALESCE(e.body, '') AS edited_text, COALESCE(e.edited_at, 0) AS edited_at
+               COALESCE(e.body, '') AS edited_text, COALESCE(e.edited_at, 0) AS edited_at,
+               CASE WHEN i.id IS NOT NULL THEN 1 ELSE 0 END AS has_image, COALESCE(i.path, '') AS image_path
              FROM whatsaqq_messages m
              LEFT JOIN whatsaqq_delivery d ON d.chat = m.chat AND d.id = m.id AND m.outgoing = 1
              LEFT JOIN whatsaqq_contacts n ON n.id = m.author
+             LEFT JOIN whatsaqq_contact_addresses pn ON pn.phone = m.author
+             LEFT JOIN whatsaqq_contact_addresses lid ON lid.lid = m.author
+             LEFT JOIN whatsaqq_contacts alt ON alt.id = COALESCE(pn.lid, lid.phone)
              LEFT JOIN whatsaqq_own_reactions r ON r.chat = m.chat AND r.id = m.id
                  AND r.outgoing = m.outgoing AND r.author = m.author
              LEFT JOIN whatsaqq_message_edits e ON e.chat = m.chat AND e.id = m.id
                  AND e.outgoing = m.outgoing AND e.author = m.author
+             LEFT JOIN whatsaqq_images i ON i.chat = m.chat AND i.id = m.id
+                 AND i.outgoing = m.outgoing AND i.author = m.author
              WHERE m.chat = ?
              ORDER BY m.timestamp DESC, m.id DESC, m.outgoing DESC, m.author DESC LIMIT ?",
         )
@@ -746,6 +894,8 @@ impl RecentArchive {
             .map(|row| {
                 let mut message: Message = serde_json::from_slice(&Zeroizing::new(row.payload))?;
                 message.delivery = message.delivery.max(row.delivery);
+                message.has_image = row.has_image != 0;
+                message.image_path = row.image_path;
                 message.group_delivered = row.group_delivered;
                 message.group_read = row.group_read;
                 message.reaction = row.reaction;
@@ -839,7 +989,9 @@ impl RecentArchive {
                  DELETE FROM whatsaqq_unread;
                  DELETE FROM whatsaqq_calls;
                  DELETE FROM whatsaqq_shell;
-                 DELETE FROM whatsaqq_contacts;",
+                 DELETE FROM whatsaqq_contact_addresses;
+                 DELETE FROM whatsaqq_contacts;
+                 DELETE FROM whatsaqq_images;",
                 )?;
                 Ok(())
             })
@@ -859,6 +1011,109 @@ mod tests {
             timestamp: index,
             ..Message::default()
         }
+    }
+
+    #[test]
+    fn reimport_restores_image_descriptor_without_exporting_media_keys() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("session.db");
+        let mut archive =
+            RecentArchive::open(path.to_str().unwrap(), &key_pragma(&[42; 32])).unwrap();
+        let chat = "12025550100@s.whatsapp.net";
+        let mut original = message(chat, 1);
+        original.author = chat.into();
+        original.text = "[图片]".into();
+        archive
+            .store(CachedHistory {
+                messages: vec![original.clone()],
+                ..CachedHistory::default()
+            })
+            .unwrap();
+        assert!(!archive.page(chat, 10).unwrap().0[0].has_image);
+        original.image = Some(super::super::wa::message::ImageMessage::default());
+        assert!(
+            !serde_json::to_value(&original)
+                .unwrap()
+                .as_object()
+                .unwrap()
+                .contains_key("image")
+        );
+        archive
+            .store(CachedHistory {
+                messages: vec![original.clone()],
+                ..CachedHistory::default()
+            })
+            .unwrap();
+        assert!(archive.page(chat, 10).unwrap().0[0].has_image);
+        assert!(archive.image_for(chat, &original.id, false, chat).is_some());
+        assert!(archive.image_for(chat, &original.id, true, chat).is_none());
+
+        let mut outgoing = message(chat, 2);
+        outgoing.outgoing = true;
+        outgoing.image = original.image;
+        outgoing.image_path = "/fixture/attached-image.jpg".into();
+        archive
+            .store(CachedHistory {
+                messages: vec![outgoing.clone()],
+                ..CachedHistory::default()
+            })
+            .unwrap();
+        let saved_path = outgoing.image_path.clone();
+        outgoing.image_path.clear();
+        archive
+            .store(CachedHistory {
+                messages: vec![outgoing.clone()],
+                ..CachedHistory::default()
+            })
+            .unwrap();
+        let messages = archive.page(chat, 10).unwrap().0;
+        let cached = messages
+            .iter()
+            .find(|message| message.id == outgoing.id)
+            .unwrap();
+        assert_eq!(cached.image_path, saved_path);
+        archive.remove_message(&outgoing).unwrap();
+        assert!(archive.image_for(chat, &outgoing.id, true, chat).is_none());
+    }
+
+    #[test]
+    fn saved_name_resolves_across_a_later_phone_and_lid_mapping() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("session.db");
+        let mut archive =
+            RecentArchive::open(path.to_str().unwrap(), &key_pragma(&[27; 32])).unwrap();
+        let phone = "12025550100@s.whatsapp.net";
+        let lid = "100000000001234@lid";
+        archive
+            .store(CachedHistory {
+                messages: vec![message(lid, 1)],
+                names: vec![
+                    ContactName {
+                        id: lid.into(),
+                        name: "～Fallback".into(),
+                        saved: false,
+                    },
+                    ContactName {
+                        id: phone.into(),
+                        name: "Saved display name".into(),
+                        saved: true,
+                    },
+                ],
+                ..CachedHistory::default()
+            })
+            .unwrap();
+        assert_eq!(archive.chats().unwrap()[0].title, "Fallback");
+        archive
+            .store(CachedHistory {
+                addresses: vec![(phone.into(), lid.into())],
+                ..CachedHistory::default()
+            })
+            .unwrap();
+        assert_eq!(archive.chats().unwrap()[0].title, "Saved display name");
+        assert_eq!(
+            archive.contact_name(lid).unwrap().as_deref(),
+            Some("Saved display name")
+        );
     }
 
     #[test]
@@ -950,6 +1205,7 @@ mod tests {
                 edits: Vec::new(),
                 unread: Vec::new(),
                 count_new_incoming: false,
+                addresses: Vec::new(),
                 group_delivery: vec![
                     GroupDelivery {
                         chat: group.to_owned(),
