@@ -26,6 +26,8 @@ pub(super) struct CachedHistory {
     #[serde(skip)]
     pub names: Vec<ContactName>,
     #[serde(skip)]
+    pub fallback_names: Vec<ContactName>,
+    #[serde(skip)]
     pub addresses: Vec<(String, String)>,
     #[serde(skip)]
     pub group_delivery: Vec<GroupDelivery>,
@@ -83,6 +85,14 @@ struct MessageRow {
     has_image: i64,
     #[diesel(sql_type = Text)]
     image_path: String,
+    #[diesel(sql_type = BigInt)]
+    has_video: i64,
+    #[diesel(sql_type = Text)]
+    video_path: String,
+    #[diesel(sql_type = Text)]
+    video_poster: String,
+    #[diesel(sql_type = BigInt)]
+    video_seconds: i64,
 }
 
 #[derive(diesel::QueryableByName)]
@@ -162,6 +172,12 @@ impl RecentArchive {
              CREATE TABLE IF NOT EXISTS whatsaqq_images (
                  chat TEXT NOT NULL, id TEXT NOT NULL, outgoing INTEGER NOT NULL, author TEXT NOT NULL,
                  payload BLOB NOT NULL, path TEXT NOT NULL DEFAULT '',
+                 PRIMARY KEY (chat, id, outgoing, author)
+             );
+             CREATE TABLE IF NOT EXISTS whatsaqq_videos (
+                 chat TEXT NOT NULL, id TEXT NOT NULL, outgoing INTEGER NOT NULL, author TEXT NOT NULL,
+                 payload BLOB NOT NULL, path TEXT NOT NULL DEFAULT '', poster TEXT NOT NULL DEFAULT '',
+                 seconds INTEGER NOT NULL DEFAULT 0,
                  PRIMARY KEY (chat, id, outgoing, author)
              );
              CREATE TABLE IF NOT EXISTS whatsaqq_message_edits (
@@ -290,7 +306,12 @@ impl RecentArchive {
             .bind::<Text, _>(&lid)
             .execute(connection)?;
         }
-        for name in history.names {
+        let names = history
+            .names
+            .into_iter()
+            .map(|name| (name, false))
+            .chain(history.fallback_names.into_iter().map(|name| (name, true)));
+        for (name, only_if_missing) in names {
             let label = name.name.trim().trim_start_matches(['~', '～']).trim();
             if label.is_empty() {
                 continue;
@@ -298,11 +319,12 @@ impl RecentArchive {
             diesel::sql_query(
                 "INSERT INTO whatsaqq_contacts (id, name, saved) VALUES (?, ?, ?)
                  ON CONFLICT (id) DO UPDATE SET name = excluded.name, saved = excluded.saved
-                 WHERE excluded.saved >= saved",
+                 WHERE ? = 0 AND excluded.saved >= saved",
             )
             .bind::<Text, _>(&name.id)
             .bind::<Text, _>(label)
             .bind::<BigInt, _>(i64::from(name.saved))
+            .bind::<BigInt, _>(i64::from(only_if_missing))
             .execute(connection)?;
         }
         for (chat, count, at) in history.unread {
@@ -384,6 +406,26 @@ impl RecentArchive {
                 .bind::<BigInt, _>(i64::from(message.outgoing)).bind::<Text, _>(author)
                 .bind::<Binary, _>(encoded.as_slice())
                 .bind::<Text, _>(&message.image_path)
+                .bind::<Text, _>(&message.chat).bind::<Text, _>(&message.id)
+                .bind::<BigInt, _>(i64::from(message.outgoing)).bind::<Text, _>(author)
+                .execute(connection)?;
+            }
+            if let Some(video) = &message.video {
+                let encoded = Zeroizing::new(video.encode_to_vec());
+                diesel::sql_query(
+                    "INSERT INTO whatsaqq_videos (chat, id, outgoing, author, payload, seconds, path)
+                     SELECT ?, ?, ?, ?, ?, ?, ? WHERE EXISTS (
+                         SELECT 1 FROM whatsaqq_messages WHERE chat = ? AND id = ? AND outgoing = ? AND author = ?
+                     )
+                     ON CONFLICT(chat, id, outgoing, author) DO UPDATE SET
+                       payload = excluded.payload, seconds = MAX(seconds, excluded.seconds),
+                       path = COALESCE(NULLIF(excluded.path, ''), whatsaqq_videos.path)",
+                )
+                .bind::<Text, _>(&message.chat).bind::<Text, _>(&message.id)
+                .bind::<BigInt, _>(i64::from(message.outgoing)).bind::<Text, _>(author)
+                .bind::<Binary, _>(encoded.as_slice())
+                .bind::<BigInt, _>(i64::from(video.seconds.unwrap_or_default()))
+                .bind::<Text, _>(&message.video_path)
                 .bind::<Text, _>(&message.chat).bind::<Text, _>(&message.id)
                 .bind::<BigInt, _>(i64::from(message.outgoing)).bind::<Text, _>(author)
                 .execute(connection)?;
@@ -668,6 +710,12 @@ impl RecentArchive {
                 .bind::<BigInt, _>(i64::from(message.outgoing))
                 .bind::<Text, _>(author)
                 .execute(connection)?;
+            diesel::sql_query("DELETE FROM whatsaqq_videos WHERE chat = ? AND id = ? AND outgoing = ? AND author = ?")
+                .bind::<Text, _>(&message.chat)
+                .bind::<Text, _>(&message.id)
+                .bind::<BigInt, _>(i64::from(message.outgoing))
+                .bind::<Text, _>(author)
+                .execute(connection)?;
             Ok(())
         })
     }
@@ -761,6 +809,34 @@ impl RecentArchive {
         self.shell_value("lists")
     }
 
+    pub(super) fn recover_message_names(&mut self) -> Result<usize, ArchiveError> {
+        if self.shell_value::<bool>("message-names-v1")? {
+            return Ok(0);
+        }
+        let added = diesel::sql_query(
+            "WITH known_names AS (
+               SELECT
+                 CASE WHEN instr(author, ':') > 0 THEN
+                   substr(author, 1, instr(author, ':') - 1) || substr(author, instr(author, '@'))
+                   ELSE author END AS id,
+                 TRIM(json_extract(CAST(payload AS TEXT), '$.sender'), ' ~～') AS name,
+                 timestamp, m.id AS message_id
+               FROM whatsaqq_messages m
+               WHERE outgoing = 0 AND (author LIKE '%@s.whatsapp.net' OR author LIKE '%@lid')
+             ), latest_names AS (
+               SELECT k.id, k.name, ROW_NUMBER() OVER (
+                 PARTITION BY k.id ORDER BY k.timestamp DESC, k.message_id DESC) AS recent
+               FROM known_names k
+               WHERE k.name <> '' AND NOT EXISTS (SELECT 1 FROM whatsaqq_contacts c WHERE c.id = k.id)
+             )
+             INSERT OR IGNORE INTO whatsaqq_contacts (id, name, saved)
+             SELECT id, name, 0 FROM latest_names WHERE recent = 1",
+        )
+        .execute(&mut self.connection)?;
+        self.set_shell_value("message-names-v1", &true)?;
+        Ok(added)
+    }
+
     pub(super) fn contact_names_recovered(&mut self) -> Result<bool, ArchiveError> {
         self.shell_value("contact-names-v1")
     }
@@ -831,10 +907,14 @@ impl RecentArchive {
         image: &super::wa::message::ImageMessage,
         fallback: &[u8],
     ) -> std::path::PathBuf {
+        self.media_cache_path(image.file_sha256.as_deref().unwrap_or(fallback), "img")
+    }
+
+    fn media_cache_path(&self, material: &[u8], extension: &str) -> std::path::PathBuf {
         use sha2::{Digest, Sha256};
-        let digest = Sha256::digest(image.file_sha256.as_deref().unwrap_or(fallback));
+        let digest = Sha256::digest(material);
         let name: String = digest.iter().map(|byte| format!("{byte:02x}")).collect();
-        self.image_dir.join(name + ".img")
+        self.image_dir.join(format!("{name}.{extension}"))
     }
 
     pub(super) fn set_image_path(
@@ -848,6 +928,69 @@ impl RecentArchive {
         diesel::sql_query("UPDATE whatsaqq_images SET path = ? WHERE chat = ? AND id = ? AND outgoing = ? AND author = ?")
             .bind::<Text, _>(path).bind::<Text, _>(chat).bind::<Text, _>(id)
             .bind::<BigInt, _>(i64::from(outgoing)).bind::<Text, _>(if outgoing { "" } else { author })
+            .execute(&mut self.connection)
+    }
+
+    pub(super) fn video_for(
+        &mut self,
+        chat: &str,
+        id: &str,
+        outgoing: bool,
+        author: &str,
+    ) -> Option<(super::wa::message::VideoMessage, std::path::PathBuf)> {
+        let row: CacheRow = diesel::sql_query(
+            "SELECT v.payload FROM whatsaqq_videos v
+             JOIN whatsaqq_messages m ON m.chat = v.chat AND m.id = v.id
+               AND m.outgoing = v.outgoing AND m.author = v.author
+             WHERE v.chat = ? AND v.id = ? AND v.outgoing = ? AND v.author = ?",
+        )
+        .bind::<Text, _>(chat)
+        .bind::<Text, _>(id)
+        .bind::<BigInt, _>(i64::from(outgoing))
+        .bind::<Text, _>(if outgoing { "" } else { author })
+        .get_result(&mut self.connection)
+        .ok()?;
+        let bytes = Zeroizing::new(row.payload);
+        let video = super::wa::message::VideoMessage::decode(&mut bytes.as_slice()).ok()?;
+        let path = self.video_cache_path(&video);
+        Some((video, path))
+    }
+
+    pub(super) fn media_directory(&self) -> &Path {
+        &self.image_dir
+    }
+
+    pub(super) fn video_cache_path(
+        &self,
+        video: &super::wa::message::VideoMessage,
+    ) -> std::path::PathBuf {
+        if let Some(hash) = video.file_sha256.as_deref() {
+            return self.media_cache_path(hash, "mp4");
+        }
+        let raw = Zeroizing::new(video.encode_to_vec());
+        self.media_cache_path(raw.as_slice(), "mp4")
+    }
+
+    pub(super) fn set_video_asset(
+        &mut self,
+        chat: &str,
+        id: &str,
+        outgoing: bool,
+        author: &str,
+        path: &str,
+        poster: bool,
+    ) -> QueryResult<usize> {
+        let sql = if poster {
+            "UPDATE whatsaqq_videos SET poster = ? WHERE chat = ? AND id = ? AND outgoing = ? AND author = ?"
+        } else {
+            "UPDATE whatsaqq_videos SET path = ? WHERE chat = ? AND id = ? AND outgoing = ? AND author = ?"
+        };
+        diesel::sql_query(sql)
+            .bind::<Text, _>(path)
+            .bind::<Text, _>(chat)
+            .bind::<Text, _>(id)
+            .bind::<BigInt, _>(i64::from(outgoing))
+            .bind::<Text, _>(if outgoing { "" } else { author })
             .execute(&mut self.connection)
     }
 
@@ -867,7 +1010,9 @@ impl RecentArchive {
                 WHERE g.chat = m.chat AND g.id = m.id AND g.stage >= 3 AND m.outgoing = 1) AS group_read,
                COALESCE(r.emoji, '') AS reaction,
                COALESCE(e.body, '') AS edited_text, COALESCE(e.edited_at, 0) AS edited_at,
-               CASE WHEN i.id IS NOT NULL THEN 1 ELSE 0 END AS has_image, COALESCE(i.path, '') AS image_path
+               CASE WHEN i.id IS NOT NULL THEN 1 ELSE 0 END AS has_image, COALESCE(i.path, '') AS image_path,
+               CASE WHEN v.id IS NOT NULL THEN 1 ELSE 0 END AS has_video, COALESCE(v.path, '') AS video_path,
+               COALESCE(v.poster, '') AS video_poster, COALESCE(v.seconds, 0) AS video_seconds
              FROM whatsaqq_messages m
              LEFT JOIN whatsaqq_delivery d ON d.chat = m.chat AND d.id = m.id AND m.outgoing = 1
              LEFT JOIN whatsaqq_contacts n ON n.id = m.author
@@ -880,6 +1025,8 @@ impl RecentArchive {
                  AND e.outgoing = m.outgoing AND e.author = m.author
              LEFT JOIN whatsaqq_images i ON i.chat = m.chat AND i.id = m.id
                  AND i.outgoing = m.outgoing AND i.author = m.author
+             LEFT JOIN whatsaqq_videos v ON v.chat = m.chat AND v.id = m.id
+                 AND v.outgoing = m.outgoing AND v.author = m.author
              WHERE m.chat = ?
              ORDER BY m.timestamp DESC, m.id DESC, m.outgoing DESC, m.author DESC LIMIT ?",
         )
@@ -896,6 +1043,10 @@ impl RecentArchive {
                 message.delivery = message.delivery.max(row.delivery);
                 message.has_image = row.has_image != 0;
                 message.image_path = row.image_path;
+                message.has_video = row.has_video != 0;
+                message.video_path = row.video_path;
+                message.video_poster = row.video_poster;
+                message.video_seconds = row.video_seconds;
                 message.group_delivered = row.group_delivered;
                 message.group_read = row.group_read;
                 message.reaction = row.reaction;
@@ -991,6 +1142,7 @@ impl RecentArchive {
                  DELETE FROM whatsaqq_shell;
                  DELETE FROM whatsaqq_contact_addresses;
                  DELETE FROM whatsaqq_contacts;
+                 DELETE FROM whatsaqq_videos;
                  DELETE FROM whatsaqq_images;",
                 )?;
                 Ok(())
@@ -1074,6 +1226,96 @@ mod tests {
         assert_eq!(cached.image_path, saved_path);
         archive.remove_message(&outgoing).unwrap();
         assert!(archive.image_for(chat, &outgoing.id, true, chat).is_none());
+    }
+
+    #[test]
+    fn video_reimport_keeps_media_private_and_preserves_the_cached_poster() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("session.db");
+        let mut archive =
+            RecentArchive::open(path.to_str().unwrap(), &key_pragma(&[26; 32])).unwrap();
+        let chat = "12025550101@s.whatsapp.net";
+        let mut original = message(chat, 1);
+        original.author = chat.into();
+        original.text = "[视频]".into();
+        archive
+            .store(CachedHistory {
+                messages: vec![original.clone()],
+                ..CachedHistory::default()
+            })
+            .unwrap();
+        assert!(!archive.page(chat, 20).unwrap().0[0].has_video);
+        let mut video = super::super::wa::message::VideoMessage::default();
+        video.seconds = Some(17);
+        video.media_key = Some(vec![9; 32]);
+        original.video = Some(video);
+        archive
+            .store(CachedHistory {
+                messages: vec![original.clone()],
+                ..CachedHistory::default()
+            })
+            .unwrap();
+        let (asset, path) = archive.video_for(chat, &original.id, false, chat).unwrap();
+        assert_eq!(asset.media_key.unwrap(), vec![9; 32]);
+        assert_eq!(path.extension().and_then(|ext| ext.to_str()), Some("mp4"));
+        archive
+            .set_video_asset(chat, &original.id, false, chat, "/fixture/poster.jpg", true)
+            .unwrap();
+        archive
+            .store(CachedHistory {
+                messages: vec![original.clone()],
+                ..CachedHistory::default()
+            })
+            .unwrap();
+        let page = archive.page(chat, 20).unwrap().0;
+        assert!(page[0].has_video);
+        assert_eq!(page[0].video_seconds, 17);
+        assert_eq!(page[0].video_poster, "/fixture/poster.jpg");
+        assert!(
+            !serde_json::to_value(&original)
+                .unwrap()
+                .as_object()
+                .unwrap()
+                .contains_key("video")
+        );
+        archive.remove_message(&original).unwrap();
+        assert!(archive.video_for(chat, &original.id, false, chat).is_none());
+    }
+
+    #[test]
+    fn recovers_an_existing_group_senders_name_for_their_direct_chat() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("session.db");
+        let mut archive =
+            RecentArchive::open(path.to_str().unwrap(), &key_pragma(&[27; 32])).unwrap();
+        let phone = "12025550101@s.whatsapp.net";
+        let lid = "100000000001235@lid";
+        let mut group_message = message("12345@g.us", 1);
+        group_message.author = "100000000001235:8@lid".into();
+        group_message.sender = "～Group sender".into();
+        archive
+            .store(CachedHistory {
+                messages: vec![group_message, message(phone, 2)],
+                addresses: vec![(phone.into(), lid.into())],
+                ..CachedHistory::default()
+            })
+            .unwrap();
+        assert_eq!(archive.recover_message_names().unwrap(), 1);
+        assert_eq!(archive.recover_message_names().unwrap(), 0);
+        assert_eq!(
+            archive.contact_name(phone).unwrap().as_deref(),
+            Some("Group sender")
+        );
+        assert_eq!(
+            archive
+                .chats()
+                .unwrap()
+                .into_iter()
+                .find(|chat| chat.id == phone)
+                .unwrap()
+                .title,
+            "Group sender"
+        );
     }
 
     #[test]
@@ -1206,6 +1448,7 @@ mod tests {
                 unread: Vec::new(),
                 count_new_incoming: false,
                 addresses: Vec::new(),
+                fallback_names: Vec::new(),
                 group_delivery: vec![
                     GroupDelivery {
                         chat: group.to_owned(),

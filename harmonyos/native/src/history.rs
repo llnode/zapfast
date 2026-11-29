@@ -2,8 +2,8 @@
 
 use super::recent::{CachedHistory, ContactName, GroupDelivery};
 use super::{
-    GroupInfo, GroupMember, Message, RecentChat, chat_image, edit_payload, message_preview,
-    quoted_text, supported_chat,
+    GroupInfo, GroupMember, Message, RecentChat, chat_image, chat_video, edit_payload,
+    message_preview, quoted_text, supported_chat,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use whatsapp_rust::prelude::{Jid, wa};
@@ -16,6 +16,7 @@ pub(super) struct RecentHistory {
     reached_end: BTreeSet<String>,
     phone_by_lid: BTreeMap<String, String>,
     statuses: Vec<super::shell::Status>,
+    message_names: BTreeMap<String, (u64, String)>,
 }
 
 impl RecentHistory {
@@ -51,7 +52,6 @@ impl RecentHistory {
             .filter(|name| !name.is_empty())
             .or(conversation.name)
             .unwrap_or_default();
-        let mut peer_name = None;
         if jid.is_group() && !conversation.participant.is_empty() {
             let mut members = Vec::new();
             for participant in &conversation.participant {
@@ -95,16 +95,29 @@ impl RecentHistory {
             };
             let sent_at = info.message_timestamp.unwrap_or(0);
             timestamp = timestamp.max(sent_at);
-            if !jid.is_group()
-                && !key.from_me.unwrap_or_default()
+            let author = if jid.is_group() {
+                key.participant
+                    .as_deref()
+                    .or(info.participant.as_deref())
+                    .and_then(|id| id.parse::<Jid>().ok())
+                    .filter(|id| id.is_pn() || id.is_lid())
+                    .map(|id| id.to_non_ad_string())
+                    .unwrap_or_default()
+            } else {
+                chat.clone()
+            };
+            if !key.from_me.unwrap_or_default()
+                && !author.is_empty()
                 && let Some(name) = info
                     .push_name
                     .as_deref()
                     .map(str::trim)
                     .filter(|name| !name.is_empty())
-                && peer_name.as_ref().is_none_or(|(at, _)| sent_at > *at)
             {
-                peer_name = Some((sent_at, name.to_owned()));
+                let current = self.message_names.entry(author.clone()).or_default();
+                if current.1.is_empty() || sent_at > current.0 {
+                    *current = (sent_at, name.to_owned());
+                }
             }
             // The preview does not yet implement expiration or view-once semantics.
             if info.ephemeral_duration.is_some_and(|duration| duration > 0)
@@ -192,31 +205,16 @@ impl RecentHistory {
                 id: id.clone(),
                 chat: chat.clone(),
                 sender: info.push_name.clone().unwrap_or_default(),
-                author: if jid.is_group() {
-                    key.participant
-                        .as_ref()
-                        .or(info.participant.as_ref())
-                        .and_then(|id| id.parse::<Jid>().ok())
-                        .map(|id| id.to_non_ad_string())
-                        .unwrap_or_default()
-                } else {
-                    chat.clone()
-                },
+                author,
                 text,
                 quote: quoted_text(content),
                 image: chat_image(content),
+                video: chat_video(content),
                 edited_at,
                 outgoing: key.from_me.unwrap_or(false),
                 delivery,
                 timestamp: i64::try_from(sent_at).unwrap_or(0),
                 ..Message::default()
-            });
-        }
-        if let Some((_, name)) = peer_name {
-            self.batch.names.push(ContactName {
-                id: chat.clone(),
-                name,
-                saved: false,
             });
         }
         if let Some(count) = conversation
@@ -406,7 +404,25 @@ impl RecentHistory {
         std::mem::take(&mut self.statuses)
     }
 
-    pub(super) fn into_batch(self) -> CachedHistory {
+    pub(super) fn into_batch(mut self) -> CachedHistory {
+        let names_in_sync: BTreeSet<_> = self
+            .batch
+            .names
+            .iter()
+            .map(|name| name.id.as_str())
+            .collect();
+        let message_names = self
+            .message_names
+            .into_iter()
+            .filter_map(|(id, (_, name))| {
+                (!names_in_sync.contains(id.as_str())).then_some(ContactName {
+                    id,
+                    name,
+                    saved: false,
+                })
+            })
+            .collect::<Vec<_>>();
+        self.batch.names.extend(message_names);
         self.batch
     }
 }

@@ -65,6 +65,16 @@ struct Message {
     has_image: bool,
     #[serde(default)]
     image_path: String,
+    #[serde(skip)]
+    video: Option<wa::message::VideoMessage>,
+    #[serde(default)]
+    has_video: bool,
+    #[serde(default)]
+    video_path: String,
+    #[serde(default)]
+    video_poster: String,
+    #[serde(default)]
+    video_seconds: i64,
 }
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -97,6 +107,7 @@ struct Snapshot {
     more_local: bool,
     history_status: &'static str,
     history_backfill: usize,
+    video_load: Option<VideoLoad>,
     avatars: Vec<Avatar>,
     account_name: String,
     account_phone: String,
@@ -104,6 +115,13 @@ struct Snapshot {
     group_info: Option<GroupInfo>,
     group_info_failed: bool,
     shell: ShellSnapshot,
+}
+
+#[derive(Serialize)]
+struct VideoLoad {
+    chat: String,
+    id: String,
+    state: &'static str,
 }
 
 #[derive(Serialize)]
@@ -195,6 +213,7 @@ impl Core {
                 more_local: false,
                 history_status: "idle",
                 history_backfill: 0,
+                video_load: None,
                 avatars: Vec::new(),
                 account_name: String::new(),
                 account_phone: String::new(),
@@ -271,6 +290,17 @@ fn chat_image(message: &wa::Message) -> Option<wa::message::ImageMessage> {
     message
         .get_base_message()
         .image_message
+        .as_option()
+        .cloned()
+}
+
+fn chat_video(message: &wa::Message) -> Option<wa::message::VideoMessage> {
+    if message.is_view_once() || message.is_ephemeral() {
+        return None;
+    }
+    message
+        .get_base_message()
+        .video_message
         .as_option()
         .cloned()
 }
@@ -449,6 +479,7 @@ async fn load_chat(archive: ArchiveHandle, chat: String, older: bool) -> Option<
                 core.snapshot.more_local = false;
                 core.snapshot.group_info = None;
                 core.snapshot.group_info_failed = false;
+                core.snapshot.video_load = None;
             } else if older {
                 core.page_size = core.page_size.saturating_add(PAGE_SIZE);
             }
@@ -484,6 +515,7 @@ async fn load_chat(archive: ArchiveHandle, chat: String, older: bool) -> Option<
                 .any(|message| {
                     (message.outgoing && message.delivery < 3)
                         || (message.text.starts_with("[图片]") && !message.has_image)
+                        || (message.text.starts_with("[视频]") && !message.has_video)
                 });
         let anchor = if refresh_receipts {
             Some(HistoryAnchor {
@@ -686,6 +718,16 @@ async fn recover_contact_names(client: Arc<Client>, archive: ArchiveHandle) {
     let query_archive = Arc::clone(&archive);
     let Some((ids, refreshed)) = tokio::task::spawn_blocking(move || {
         let mut archive = query_archive.lock().ok()?;
+        if archive.recover_message_names().ok()? > 0 {
+            if let Ok(chats) = archive.chats() {
+                update(|snapshot| {
+                    if snapshot.status == "online" {
+                        snapshot.chats = chats;
+                    }
+                });
+            }
+            let _ = read_view(&mut archive);
+        }
         Some((
             archive.contact_addresses().ok()?,
             archive.contact_names_recovered().ok()?,
@@ -715,24 +757,98 @@ async fn recover_contact_names(client: Arc<Client>, archive: ArchiveHandle) {
         )
         .await;
     }
-    if refreshed || !client.is_logged_in() {
-        return;
-    }
-    let result = tokio::time::timeout(
-        Duration::from_secs(40),
-        client.resync_app_state(
-            [whatsapp_rust::WAPatchName::CriticalUnblockLow],
-            whatsapp_rust::AppStateResyncMode::Snapshot,
-        ),
-    )
-    .await;
-    if matches!(result, Ok(Ok(report)) if report.all_synced()) {
-        let _ = tokio::task::spawn_blocking(move || {
-            if let Ok(mut archive) = archive.lock() {
-                let _ = archive.set_shell_value("contact-names-v1", &true);
-            }
-        })
+    if !refreshed && client.is_logged_in() {
+        let result = tokio::time::timeout(
+            Duration::from_secs(40),
+            client.resync_app_state(
+                [whatsapp_rust::WAPatchName::CriticalUnblockLow],
+                whatsapp_rust::AppStateResyncMode::Snapshot,
+            ),
+        )
         .await;
+        if matches!(result, Ok(Ok(report)) if report.all_synced()) {
+            let marker_archive = Arc::clone(&archive);
+            let _ = tokio::task::spawn_blocking(move || {
+                if let Ok(mut archive) = marker_archive.lock() {
+                    let _ = archive.set_shell_value("contact-names-v1", &true);
+                }
+            })
+            .await;
+        }
+    }
+    fill_public_contact_names(&client, archive).await;
+}
+
+async fn fill_public_contact_names(client: &Client, archive: ArchiveHandle) {
+    let candidate_archive = Arc::clone(&archive);
+    let Ok(Ok(candidates)) = tokio::task::spawn_blocking(move || {
+        candidate_archive.lock().expect("recent archive").chats()
+    })
+    .await
+    else {
+        return;
+    };
+    let missing: Vec<Jid> = candidates
+        .into_iter()
+        .filter_map(|chat| {
+            let title = chat.title.trim();
+            if chat.preview.is_empty()
+                || (!title.is_empty()
+                    && !title
+                        .bytes()
+                        .all(|byte| byte.is_ascii_digit() || b" +()-.".contains(&byte)))
+            {
+                return None;
+            }
+            let jid = chat.id.parse::<Jid>().ok()?;
+            ((jid.is_pn() || jid.is_lid()) && !jid.is_psa()).then_some(jid)
+        })
+        .collect();
+    for batch in missing.chunks(25) {
+        if !client.is_logged_in() {
+            return;
+        }
+        let Ok(Ok(profiles)) = tokio::time::timeout(
+            Duration::from_secs(8),
+            client.contacts().get_user_info(batch),
+        )
+        .await
+        else {
+            return;
+        };
+        let mut patch = CachedHistory::default();
+        for (jid, profile) in profiles {
+            if let Some(pair) = profile
+                .pn_jid
+                .as_ref()
+                .zip(profile.lid.as_ref())
+                .and_then(|(phone, lid)| contact_address_pair(phone, lid))
+                .or_else(|| {
+                    profile
+                        .pn_jid
+                        .as_ref()
+                        .or(profile.lid.as_ref())
+                        .and_then(|id| contact_address_pair(&jid, id))
+                })
+            {
+                patch.addresses.push(pair);
+            }
+            let name = profile
+                .verified_name
+                .and_then(|record| record.name)
+                .filter(|name| !name.trim().is_empty())
+                .or_else(|| profile.username.map(|username| format!("@{username}")));
+            if let Some(name) = name {
+                patch.fallback_names.push(ContactName {
+                    id: jid.to_non_ad_string(),
+                    name,
+                    saved: false,
+                });
+            }
+        }
+        if !patch.fallback_names.is_empty() || !patch.addresses.is_empty() {
+            record_history(Arc::clone(&archive), patch, None).await;
+        }
     }
 }
 
@@ -1191,8 +1307,141 @@ async fn fetch_chat_image(client: &Arc<Client>, archive: ArchiveHandle, action: 
     }
 }
 
+fn stage_local_video(directory: &Path, bytes: &[u8]) -> Option<tempfile::NamedTempFile> {
+    use std::io::Write as _;
+    std::fs::create_dir_all(directory).ok()?;
+    let mut stage = tempfile::NamedTempFile::new_in(directory).ok()?;
+    stage.write_all(bytes).ok()?;
+    Some(stage)
+}
+
+async fn download_video(
+    client: &Client,
+    video: &wa::message::VideoMessage,
+    target: &Path,
+) -> Option<()> {
+    const MAX_VIDEO: u64 = 512 * 1024 * 1024;
+    let dir = target.parent()?;
+    std::fs::create_dir_all(dir).ok()?;
+    let stage = tempfile::NamedTempFile::new_in(dir).ok()?;
+    let download = stage.reopen().ok()?;
+    let limits = whatsapp_rust::download::DownloadLimits::new(MAX_VIDEO + 4096, MAX_VIDEO);
+    tokio::time::timeout(
+        Duration::from_secs(120),
+        client.download_to_writer(video, download, limits),
+    )
+    .await
+    .ok()?
+    .ok()?;
+    stage.persist(target).ok().map(|_| ())
+}
+
+async fn fetch_video_asset(
+    client: &Arc<Client>,
+    archive: ArchiveHandle,
+    action: MessageAction,
+    poster: bool,
+) -> Option<()> {
+    let lookup = Arc::clone(&archive);
+    let chat = action.chat.clone();
+    let id = action.id.clone();
+    let author = action.author.clone();
+    let outgoing = action.outgoing;
+    let (video, path) = tokio::task::spawn_blocking(move || {
+        lookup.lock().ok()?.video_for(&chat, &id, outgoing, &author)
+    })
+    .await
+    .ok()
+    .flatten()?;
+    let asset = if poster {
+        let poster_path = path.with_extension("jpg");
+        if poster_path.is_file() {
+            poster_path
+        } else {
+            let bytes = video.jpeg_thumbnail?;
+            if !bytes.starts_with(&[0xff, 0xd8, 0xff]) {
+                return None;
+            }
+            tokio::task::spawn_blocking(move || cache_image(poster_path, &bytes))
+                .await
+                .ok()
+                .flatten()?
+        }
+    } else {
+        if !path.is_file() {
+            download_video(client, &video, &path).await?;
+        }
+        path
+    };
+    tokio::task::spawn_blocking(move || {
+        let mut archive = archive.lock().ok()?;
+        let updated = archive
+            .set_video_asset(
+                &action.chat,
+                &action.id,
+                action.outgoing,
+                &action.author,
+                asset.to_str()?,
+                poster,
+            )
+            .ok()?;
+        (updated > 0).then_some(())?;
+        read_view(&mut archive).ok()
+    })
+    .await
+    .ok()
+    .flatten()
+}
+
+fn start_video_load(
+    client: Arc<Client>,
+    archive: ArchiveHandle,
+    action: MessageAction,
+    poster: bool,
+) {
+    {
+        let mut core = CORE.lock().expect("session state");
+        if core.snapshot.view != action.chat {
+            return;
+        }
+        if !poster {
+            if core.snapshot.video_load.as_ref().is_some_and(|load| {
+                load.chat == action.chat && load.id == action.id && load.state == "loading"
+            }) {
+                return;
+            }
+            core.snapshot.video_load = Some(VideoLoad {
+                chat: action.chat.clone(),
+                id: action.id.clone(),
+                state: "loading",
+            });
+            core.snapshot.revision = core.snapshot.revision.wrapping_add(1);
+        }
+    }
+    tokio::spawn(async move {
+        let chat = action.chat.clone();
+        let id = action.id.clone();
+        let result = fetch_video_asset(&client, archive, action, poster).await;
+        if !poster {
+            update(|snapshot| {
+                if let Some(load) = snapshot.video_load.as_mut()
+                    && load.chat == chat
+                    && load.id == id
+                {
+                    load.state = if result.is_some() { "ready" } else { "failed" };
+                }
+            });
+        }
+    });
+}
+
 async fn shell_action(client: &Arc<Client>, archive: ArchiveHandle, kind: String, value: String) {
     match kind.as_str() {
+        "fetch-video" | "video-poster" => {
+            if let Ok(action) = serde_json::from_str::<MessageAction>(&value) {
+                start_video_load(Arc::clone(client), archive, action, kind == "video-poster");
+            }
+        }
         "fetch-image" | "image-history" => {
             let Ok(action) = serde_json::from_str::<MessageAction>(&value) else {
                 return;
@@ -1680,6 +1929,7 @@ async fn run(
                                 snapshot.more_local = false;
                                 snapshot.history_status = "idle";
                                 snapshot.history_backfill = 0;
+                                snapshot.video_load = None;
                                 snapshot.avatars.clear();
                                 snapshot.account_name.clear();
                                 snapshot.account_phone.clear();
@@ -2170,6 +2420,7 @@ async fn run(
                     text,
                     quote: quoted_text(&ctx.message),
                     image: chat_image(&ctx.message),
+                    video: chat_video(&ctx.message),
                     outgoing: source.is_from_me,
                     delivery: i64::from(source.is_from_me),
                     timestamp: ctx.info.timestamp.timestamp(),
@@ -2310,8 +2561,24 @@ async fn run(
                     Some(context)
                 } else { None };
                 let mut sent_image_bytes = None;
+                let mut sent_video_file = None;
                 let sent = if let Some(attachment) = attachment {
-                    attachment.send(&client, chat, image.unwrap_or_default(), quoted).await
+                    let data = image.unwrap_or_default();
+                    let data = if matches!(attachment, attachment::Attachment::Video { .. }) {
+                        let directory = archive.lock().expect("recent archive").media_directory().to_path_buf();
+                        let Ok((data, stage)) = tokio::task::spawn_blocking(move || {
+                            let stage = stage_local_video(&directory, &data);
+                            (data, stage)
+                        }).await else {
+                            update(|snapshot| { snapshot.sending = false; snapshot.send_failed = true; });
+                            continue;
+                        };
+                        sent_video_file = stage;
+                        data
+                    } else {
+                        data
+                    };
+                    attachment.send(&client, chat, data, quoted).await
                 } else if let Some(bytes) = image {
                     use whatsapp_rust::media::{ImageOptions, image_message};
                     use whatsapp_rust::upload::UploadOptions;
@@ -2350,12 +2617,24 @@ async fn run(
                     } else {
                         String::new()
                     };
+                    let video = chat_video(&sent.message);
+                    let video_path = if let (Some(video), Some(file)) = (&video, sent_video_file) {
+                        let target = archive.lock().expect("recent archive").video_cache_path(video);
+                        tokio::task::spawn_blocking(move || {
+                            file.persist(&target).ok()?;
+                            target.into_os_string().into_string().ok()
+                        }).await.ok().flatten().unwrap_or_default()
+                    } else {
+                        String::new()
+                    };
                     let message = Message {
                         id: sent.message_id.to_string(),
                         chat: address,
                         text: message_preview(&sent.message).unwrap_or(text),
                         quote: quoted_text(&sent.message),
                         image: descriptor,
+                        video,
+                        video_path,
                         image_path,
                         outgoing: true,
                         delivery: 1,

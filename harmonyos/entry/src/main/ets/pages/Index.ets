@@ -61,9 +61,11 @@ const EMOJI_CHOICES: string[] = [
 
 class HeaderButtonMaterial implements AttributeModifier<ButtonAttribute> {
   private readonly primary: boolean;
+  private readonly tint: ResourceColor;
 
-  constructor(primary: boolean) {
+  constructor(primary: boolean, tint: ResourceColor = Color.Transparent) {
     this.primary = primary;
+    this.tint = tint;
   }
 
   applyNormalAttribute(button: ButtonAttribute): void {
@@ -78,7 +80,7 @@ class HeaderButtonMaterial implements AttributeModifier<ButtonAttribute> {
           lightEffect: {}
         }) : new uiMaterial.ImmersiveMaterial({
           style: uiMaterial.ImmersiveStyle.ULTRA_THIN,
-          materialColor: Color.Transparent,
+          materialColor: this.tint,
           applyShadow: false,
           colorInvert: true,
           interactive: true,
@@ -86,47 +88,6 @@ class HeaderButtonMaterial implements AttributeModifier<ButtonAttribute> {
         }));
     } else {
       button.backgroundColor(this.primary ? ACTION_GREEN : Color.Transparent);
-    }
-  }
-}
-
-class ComposerButtonMaterial implements AttributeModifier<ButtonAttribute> {
-  applyNormalAttribute(button: ButtonAttribute): void {
-    button.backgroundColor(Color.Transparent);
-    if (GLASS_AVAILABLE) {
-      button.systemMaterial(new uiMaterial.ImmersiveMaterial({
-        style: uiMaterial.ImmersiveStyle.REGULAR,
-        materialColor: '#24FFFFFF',
-        colorInvert: true,
-        applyShadow: false,
-        interactive: true,
-        lightEffect: { color: Color.White }
-      }));
-    } else {
-      button.backgroundBlurStyle(BlurStyle.COMPONENT_ULTRA_THIN);
-    }
-  }
-}
-
-class ImageDownloadMaterial implements AttributeModifier<ButtonAttribute> {
-  private readonly tint: string;
-
-  constructor(tint: string) {
-    this.tint = tint;
-  }
-
-  applyNormalAttribute(button: ButtonAttribute): void {
-    if (GLASS_AVAILABLE) {
-      button.backgroundColor(Color.Transparent).systemMaterial(new uiMaterial.ImmersiveMaterial({
-        style: uiMaterial.ImmersiveStyle.REGULAR,
-        materialColor: this.tint,
-        colorInvert: false,
-        applyShadow: false,
-        interactive: true,
-        lightEffect: { color: Color.White }
-      }));
-    } else {
-      button.backgroundColor(Color.Transparent);
     }
   }
 }
@@ -145,8 +106,8 @@ class PhoneTabMaterial implements AttributeModifier<TabsAttribute> {
   applyNormalAttribute(tabs: TabsAttribute): void {
     if (deviceInfo.sdkApiVersion >= IMMERSIVE_MATERIAL_API) {
       tabs.barOverlap(true).barFloatingStyle({
-        barWidth: { smallBarWidth: this.showText ? 264 : 216, mediumBarWidth: this.showText ? 264 : 216,
-          largeBarWidth: this.showText ? 264 : 216 },
+        barWidth: { smallBarWidth: this.showText ? 228 : 180, mediumBarWidth: this.showText ? 228 : 180,
+          largeBarWidth: this.showText ? 228 : 180 },
         barSideMargin: 18,
         barBottomMargin: 10 + this.safeBottom,
         maskColor: Color.Transparent,
@@ -188,6 +149,10 @@ interface ChatMessage {
   editedAt: number;
   hasImage: boolean;
   imagePath: string;
+  hasVideo: boolean;
+  videoPath: string;
+  videoPoster: string;
+  videoSeconds: number;
 }
 
 interface MessageRow {
@@ -244,7 +209,10 @@ class ChatMessages implements IDataSource {
           operations.push({ type: DataOperationType.ADD, index: index - added, count: added });
           added = 0;
         }
-        if (previous[oldIndex].imagePath !== next[index].imagePath || previous[oldIndex].hasImage !== next[index].hasImage || previous[oldIndex].delivery !== next[index].delivery || previous[oldIndex].reaction !== next[index].reaction || previous[oldIndex].editedAt !== next[index].editedAt || previous[oldIndex].sender !== next[index].sender ||
+        if (previous[oldIndex].videoPath !== next[index].videoPath ||
+          previous[oldIndex].videoPoster !== next[index].videoPoster ||
+          previous[oldIndex].hasVideo !== next[index].hasVideo || previous[oldIndex].videoSeconds !== next[index].videoSeconds ||
+          previous[oldIndex].imagePath !== next[index].imagePath || previous[oldIndex].hasImage !== next[index].hasImage || previous[oldIndex].delivery !== next[index].delivery || previous[oldIndex].reaction !== next[index].reaction || previous[oldIndex].editedAt !== next[index].editedAt || previous[oldIndex].sender !== next[index].sender ||
           previous[oldIndex].groupDelivered !== next[index].groupDelivered || previous[oldIndex].groupRead !== next[index].groupRead) {
           operations.push({ type: DataOperationType.CHANGE, index: index });
         }
@@ -328,6 +296,12 @@ interface ShellSnapshot {
   composeChat: string;
 }
 
+interface VideoLoad {
+  chat: string;
+  id: string;
+  state: string;
+}
+
 interface Snapshot {
   revision: number;
   status: string;
@@ -344,6 +318,7 @@ interface Snapshot {
   view: string;
   moreLocal: boolean;
   historyStatus: string;
+  videoLoad: VideoLoad | null;
   historyBackfill: number;
   avatars: Avatar[];
   accountName: string;
@@ -422,6 +397,14 @@ struct Index {
   @State private photoPath: string = '';
   @State private photoIsVideo: boolean = false;
   @State private viewingImage: string = '';
+  @State private viewingVideo: ChatMessage | null = null;
+  @State private videoState: string = 'idle';
+  @State private videoPosition: number = 0;
+  @State private videoDuration: number = 0;
+  @State private videoPlaying: boolean = false;
+  @State private videoPrepared: boolean = false;
+  private videoScrubbing: boolean = false;
+  private readonly videoController: VideoController = new VideoController();
   @State private imageZoom: number = 1;
   @State private imageX: number = 0;
   @State private imageY: number = 0;
@@ -493,7 +476,6 @@ struct Index {
   private readonly headerMaterial: HeaderButtonMaterial = new HeaderButtonMaterial(false);
   private readonly primaryHeaderMaterial: HeaderButtonMaterial = new HeaderButtonMaterial(true);
   private readonly switchMaterial: SwitchMaterial = new SwitchMaterial();
-  private readonly composerMaterial: ComposerButtonMaterial = new ComposerButtonMaterial();
   private chatListMounted: boolean = false;
   private firstVisibleMessage: number = 0;
   private gestureTowardHistory: boolean = false;
@@ -558,6 +540,10 @@ struct Index {
   }
 
   onBackPress(): boolean {
+    if (this.viewingVideo !== null) {
+      this.closeVideo();
+      return true;
+    }
     if (this.viewingImage.length > 0) {
       if (this.imageMenuVisible) {
         this.imageMenuVisible = false;
@@ -740,6 +726,7 @@ struct Index {
       this.historyStatus = snapshot.historyStatus;
       this.moreLocal = snapshot.moreLocal;
       this.updateMessages(snapshot.messages);
+      this.updateVideo(snapshot);
       if (cameOnline && this.selected.length > 0 && !snapshot.moreLocal
         && snapshot.historyStatus !== 'loading') {
         this.loadHistory(false);
@@ -824,7 +811,8 @@ struct Index {
     let result: cameraPicker.PickerResult;
     try {
       const profile: cameraPicker.PickerProfile = { cameraPosition: camera.CameraPosition.CAMERA_POSITION_BACK };
-      result = await cameraPicker.pick(context, [cameraPicker.PickerMediaType.PHOTO], profile);
+      result = await cameraPicker.pick(context,
+        [cameraPicker.PickerMediaType.PHOTO, cameraPicker.PickerMediaType.VIDEO], profile);
     } catch (error) {
       hilog.warn(0, 'WhatsAqq', 'Camera picker failed (%{public}d)', (error as BusinessError).code);
       this.feedback = this.tr('无法打开系统相机，请重试。');
@@ -835,12 +823,13 @@ struct Index {
       this.mediaPickerPending = false;
       return;
     }
+    const video = result.mediaType === cameraPicker.PickerMediaType.VIDEO;
     try {
       if (result.resultCode !== 0 || this.selected !== chat) {
         return;
       }
-      if (!result.resultUri || !await this.stageMedia(result.resultUri, chat, false)) {
-        this.feedback = this.tr('未能读取刚拍摄的照片，请重拍。');
+      if (!result.resultUri || !await this.stageMedia(result.resultUri, chat, video)) {
+        this.feedback = video ? this.tr('无法读取选中的视频。') : this.tr('未能读取刚拍摄的照片，请重拍。');
         if (chat.length === 0) {
           this.cameraError = this.feedback;
           this.panel = 'camera';
@@ -853,7 +842,7 @@ struct Index {
       }
     } catch (error) {
       hilog.warn(0, 'WhatsAqq', 'Camera image staging failed (%{public}d)', (error as BusinessError).code);
-      this.feedback = this.tr('未能读取刚拍摄的照片，请重拍。');
+      this.feedback = video ? this.tr('无法读取选中的视频。') : this.tr('未能读取刚拍摄的照片，请重拍。');
       if (chat.length === 0) {
         this.cameraError = this.feedback;
         this.panel = 'camera';
@@ -2758,11 +2747,11 @@ struct Index {
         MenuItem({ content: this.tr('转发'), symbolStartIcon: new SymbolGlyphModifier($r('sys.symbol.arrowshape_turn_up_right')) })
           .onClick(() => this.openMessageAction('message-forward', message));
       }
-      if (message.imagePath) {
+      if (message.imagePath || message.videoPath) {
         MenuItem({ content: this.tr('保存到相册'), symbolStartIcon: new SymbolGlyphModifier($r('sys.symbol.arrow_down_to_line')) })
-          .onClick(() => { void this.saveImage(message.imagePath); });
+          .onClick(() => { void this.saveToGallery(message.imagePath || message.videoPath, Boolean(message.videoPath)); });
       }
-      if (!this.isImage(message) || !/^\[图片\]$/.test(message.text)) {
+      if (!/^\[(图片|视频)\]$/.test(message.text)) {
         MenuItem({ content: this.tr('拷贝'), symbolStartIcon: new SymbolGlyphModifier($r('sys.symbol.doc')) })
           .onClick(() => { void this.copyMessage(message); });
       }
@@ -2772,7 +2761,7 @@ struct Index {
       }
       MenuItem({ content: this.tr('删除'), symbolStartIcon: new SymbolGlyphModifier($r('sys.symbol.trash')) })
         .contentFontColor('#DF4B55').onClick(() => {
-          if (this.isImage(message)) {
+          if (this.isImage(message) || this.isVideo(message)) {
             this.requestMessageAction('message-delete', message);
           } else {
             this.openMessageAction('message-delete', message);
@@ -2960,23 +2949,19 @@ struct Index {
   }
 
   @Builder
-  private composerButton(icon: Resource, label: string, action: () => void) {
-    Button({ type: ButtonType.Circle }) {
-      SymbolGlyph(icon).fontSize(21).fontColor([GLASS_AVAILABLE ? $r('sys.color.font_primary') : INK]);
-    }.width(40).height(40).borderRadius(20)
-      .border({ width: '1px', color: '#3DFFFFFF' })
-      .attributeModifier(this.composerMaterial)
-      .accessibilityText(label).onClick(action);
-  }
-
-  @Builder
   private composerInput() {
     Row({ space: 6 }) {
       if (this.editingMessage === null) {
-        this.composerButton($r('sys.symbol.plus'), this.tr('附件'), () => this.toggleTray('attachment'));
+        this.iconButton($r('sys.symbol.plus'), this.tr('附件'), () => this.toggleTray('attachment'));
       }
-      this.composerButton($r('sys.symbol.face_smiling'), this.tr('表情'), () => this.toggleTray('emoji'));
+      this.iconButton($r('sys.symbol.face_smiling'), this.tr('表情'), () => this.toggleTray('emoji'));
       Stack({ alignContent: Alignment.Start }) {
+        Button({ type: ButtonType.Capsule }) {
+          Row();
+        }.width('100%').height('100%').borderRadius(22).clip(true)
+          .attributeModifier(this.headerMaterial)
+          .backgroundBlurStyle(GLASS_AVAILABLE ? BlurStyle.NONE : BlurStyle.COMPONENT_ULTRA_THIN)
+          .accessibilityLevel('no').hitTestBehavior(HitTestMode.None);
         TextArea({ placeholder: this.tr('输入消息'), text: this.draft, controller: this.composerController })
           .id('chat-composer-input')
           .width('100%').height('100%').padding({ left: 12, right: 12, top: 11, bottom: 11 })
@@ -2988,7 +2973,7 @@ struct Index {
           Text(this.tr('输入消息')).fontSize(16).lineHeight(22).fontColor(BUBBLE_META).margin({ left: 12, right: 12 })
             .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis }).accessibilityLevel('no').hitTestBehavior(HitTestMode.None);
         }
-      }.layoutWeight(1).height('100%').backgroundBlurStyle(BlurStyle.COMPONENT_ULTRA_THIN).borderRadius(22).clip(true)
+      }.layoutWeight(1).height('100%')
         .onAreaChange((_before: Area, area: Area) => {
           const width = Number(area.width);
           if (Math.abs(width - this.composerWidth) > 1) {
@@ -2996,7 +2981,7 @@ struct Index {
           }
         });
       if (this.editingMessage === null && this.draft.trim().length === 0 && !(this.photoPath.length > 0 && this.photoChat === this.selected)) {
-        this.composerButton($r('sys.symbol.camera'), this.tr('拍照'), () => {
+        this.iconButton($r('sys.symbol.camera'), this.tr('拍照'), () => {
           this.composerTray = '';
           void this.takePhoto();
         });
@@ -3004,9 +2989,8 @@ struct Index {
         Button({ type: ButtonType.Circle }) {
           SymbolGlyph(this.editingMessage === null ? $r('sys.symbol.paperplane') : $r('sys.symbol.checkmark'))
             .fontSize(20).fontColor([$r('sys.color.brand')]);
-        }.width(40).height(40).borderRadius(20)
-          .border({ width: '1px', color: '#3DFFFFFF' })
-          .attributeModifier(this.composerMaterial)
+        }.width(40).height(40).borderRadius(20).clip(true)
+          .attributeModifier(this.headerMaterial)
           .accessibilityText(this.editingMessage !== null ? this.tr('保存编辑') : this.sending ? this.tr('发送中') : this.tr('发送'))
           .enabled(this.status === 'online' && !this.sending && !this.preparingPhoto &&
             (this.editingMessage === null || (this.messageActionState !== 'loading' &&
@@ -3069,7 +3053,7 @@ struct Index {
           Button(this.tr('移除')).enabled(!this.sending && !this.preparingPhoto).onClick(() => this.clearPhoto());
         }.width('100%').padding(6);
       }
-      this.composerInput();
+      this.titleBar(() => { this.composerInput(); }, this.composerHeight());
       if (this.composerTray === 'attachment') {
         this.attachmentGrid();
       } else if (this.composerTray === 'emoji') {
@@ -3144,6 +3128,139 @@ struct Index {
 
   private isImage(message: ChatMessage): boolean {
     return message.hasImage || message.text.startsWith('[图片]');
+  }
+
+  private isVideo(message: ChatMessage): boolean {
+    return message.hasVideo || message.text.startsWith('[视频]');
+  }
+
+  private durationLabel(seconds: number): string {
+    const elapsed = Math.max(0, Math.floor(seconds));
+    const time = Math.floor(elapsed / 60).toString() + ':' + (elapsed % 60).toString().padStart(2, '0');
+    return time;
+  }
+
+  private requestVideo(message: ChatMessage, poster: boolean = false): void {
+    if (message.chat !== this.selected) {
+      return;
+    }
+    const key = this.thumbnailKey(message);
+    const now = Date.now();
+    if (poster && now - (this.requestedImages.get(key) ?? 0) < 15000) {
+      return;
+    }
+    const kind = poster ? 'video-poster' : message.hasVideo ? 'fetch-video' : 'image-history';
+    if (native.shellAction(kind, JSON.stringify({
+      chat: message.chat, id: message.id, author: message.author, outgoing: message.outgoing
+    }))) {
+      if (poster) {
+        this.requestedImages.set(key, now);
+      } else {
+        this.videoState = message.hasVideo ? 'loading' : 'history';
+      }
+    } else if (!poster) {
+      this.videoState = 'failed';
+    }
+  }
+
+  private openVideo(message: ChatMessage): void {
+    this.imageFeedback = '';
+    this.viewingVideo = message;
+    this.videoState = 'idle';
+    this.videoDuration = message.videoSeconds;
+    this.videoPosition = 0;
+    this.videoPrepared = false;
+    this.videoPlaying = false;
+    this.videoScrubbing = false;
+    if (!message.videoPath) {
+      if (this.status === 'online') {
+        this.requestVideo(message);
+      } else {
+        this.videoState = 'failed';
+      }
+    }
+  }
+
+  private closeVideo(): void {
+    if (this.viewingVideo?.videoPath && this.videoState !== 'failed') {
+      this.videoController.stop();
+    }
+    this.viewingVideo = null;
+    this.videoState = 'idle';
+    this.videoPlaying = false;
+  }
+
+  private updateVideo(snapshot: Snapshot): void {
+    const previous = this.viewingVideo;
+    if (previous === null) {
+      return;
+    }
+    const current = snapshot.messages.find((message: ChatMessage): boolean => message.id === previous.id &&
+      message.outgoing === previous.outgoing && message.author === previous.author);
+    if (current === undefined) {
+      return;
+    }
+    const load = snapshot.videoLoad;
+    if (previous.videoPath !== current.videoPath || previous.hasVideo !== current.hasVideo ||
+      previous.videoPoster !== current.videoPoster) {
+      this.viewingVideo = current;
+    }
+    if (current.videoPath) {
+      return;
+    }
+    if (!previous.hasVideo && current.hasVideo) {
+      this.requestVideo(current);
+    } else if (load !== null && load.chat === current.chat && load.id === current.id) {
+      this.videoState = load.state;
+    } else if (this.videoState === 'history' &&
+      ['timeout', 'failed', 'empty', 'unavailable', 'received', 'offline'].includes(snapshot.historyStatus)) {
+      this.videoState = 'failed';
+    }
+  }
+
+  private retryVideo(video: ChatMessage): void {
+    if (video.videoPath) {
+      this.videoPosition = 0;
+      this.videoPrepared = false;
+      this.videoState = 'idle';
+    } else if (this.status === 'online') {
+      this.requestVideo(video);
+    }
+  }
+
+  @Builder
+  private videoBubble(message: ChatMessage) {
+    Column({ space: 5 }) {
+      Stack({ alignContent: Alignment.Center }) {
+        if (message.videoPoster) {
+          Image(fileUri.getUriFromPath(message.videoPoster))
+            .width('100%').height('100%').objectFit(ImageFit.Cover);
+        }
+        Button({ type: ButtonType.Circle }) {
+          SymbolGlyph($r('sys.symbol.play_fill')).fontSize(19).fontColor([Color.White]);
+        }.width(38).height(38).backgroundColor('#78000000').borderRadius(19)
+          .accessibilityText(this.tr('播放视频')).onClick(() => this.openVideo(message));
+        if (message.videoSeconds > 0) {
+          Text(this.durationLabel(message.videoSeconds)).fontSize(11).fontColor(Color.White)
+            .padding({ left: 5, right: 5, top: 2, bottom: 2 }).backgroundColor('#79000000').borderRadius(5)
+            .align(Alignment.BottomEnd).margin(6);
+        }
+      }.width(174).height(122).borderRadius(9).clip(true).backgroundColor('#5037494F')
+        .accessibilityText(this.tr('播放视频')).onClick(() => this.openVideo(message))
+        .bindContextMenu(this.bubbleMenu(message), ResponseType.LongPress, {
+          systemMaterial: this.menuMaterial, preview: MenuPreviewMode.IMAGE
+        })
+        .onVisibleAreaChange([0, 0.5], (visible: boolean, ratio: number) => {
+          if (visible && ratio >= 0.5 && message.hasVideo && !message.videoPoster) {
+            this.requestVideo(message, true);
+          }
+        });
+      if (message.text !== '[视频]') {
+        Text(message.text.replace(/^\[视频\] ?/, '')).fontSize(16).fontColor(BUBBLE_TEXT);
+      }
+      Row() { this.bubbleMetadata(message); }.alignSelf(ItemAlign.End);
+    }.width(174).constraintSize({ maxWidth: '100%' })
+      .alignItems(message.outgoing ? HorizontalAlign.End : HorizontalAlign.Start);
   }
 
   private openImage(message: ChatMessage): void {
@@ -3248,18 +3365,26 @@ struct Index {
     }
   }
 
-  private async saveImage(path: string = this.viewingImage): Promise<void> {
+  private async saveImage(): Promise<void> {
+    await this.saveToGallery(this.viewingImage, false);
+  }
+
+  private galleryViewerIsOpen(path: string): boolean {
+    return this.viewingImage === path || this.viewingVideo?.videoPath === path;
+  }
+
+  private async saveToGallery(path: string, video: boolean): Promise<void> {
     if (this.savingImage || !path) {
       return;
     }
-    const viewer = this.viewingImage === path;
+    const viewer = this.galleryViewerIsOpen(path);
     const chat = this.selected;
     const context = this.getUIContext().getHostContext() as common.UIAbilityContext;
     let staged = '';
     this.savingImage = true;
     this.imageFeedback = '';
     try {
-      const extension = await this.imageExtension(path);
+      const extension = video ? 'mp4' : await this.imageExtension(path);
       staged = context.cacheDir + '/WhatsAqq-' + Date.now().toString() + '.' + (extension || 'jpg');
       if (extension) {
         await fileIo.copyFile(path, staged);
@@ -3276,7 +3401,7 @@ struct Index {
       }
       const helper = photoAccessHelper.getPhotoAccessHelper(context);
       const uris = await helper.showAssetsCreationDialog([fileUri.getUriFromPath(staged)],
-        [{ fileNameExtension: extension || 'jpg', photoType: photoAccessHelper.PhotoType.IMAGE }]);
+        [{ fileNameExtension: extension || 'jpg', photoType: video ? photoAccessHelper.PhotoType.VIDEO : photoAccessHelper.PhotoType.IMAGE }]);
       if (uris.length > 0) {
         const destination = await fileIo.open(uris[0], fileIo.OpenMode.WRITE_ONLY | fileIo.OpenMode.TRUNC);
         try {
@@ -3284,17 +3409,18 @@ struct Index {
         } finally {
           await fileIo.close(destination);
         }
-        if (viewer && this.viewingImage === path) {
+        if (viewer && this.galleryViewerIsOpen(path)) {
           this.imageFeedback = this.tr('已保存到相册');
         } else if (this.selected === chat) {
           this.feedback = this.tr('已保存到相册');
         }
       }
     } catch (_) {
-      if (viewer && this.viewingImage === path) {
-        this.imageFeedback = this.tr('无法保存图片，请重试。');
+      const error = video ? this.tr('无法保存视频，请重试。') : this.tr('无法保存图片，请重试。');
+      if (viewer && this.galleryViewerIsOpen(path)) {
+        this.imageFeedback = error;
       } else if (this.selected === chat) {
-        this.feedback = this.tr('无法保存图片，请重试。');
+        this.feedback = error;
       }
     } finally {
       if (staged) {
@@ -3318,6 +3444,28 @@ struct Index {
           }
         });
     }
+  }
+
+  @Builder
+  private mediaViewerControls(save: () => void, canSave: boolean, tint: string, video: boolean = false) {
+    Row({ space: 10 }) {
+      if (video) {
+        this.iconButton($r('sys.symbol.chevron_left'), this.tr('关闭视频'), () => this.closeVideo());
+      }
+      Blank();
+      if (this.imageFeedback.length > 0) {
+        Text(this.imageFeedback).fontColor(Color.White).fontSize(14).maxLines(2);
+      }
+      Stack() {
+        Circle({ width: 46, height: 46 }).fill(tint).hitTestBehavior(HitTestMode.None);
+        Button({ type: ButtonType.Circle }) {
+          SymbolGlyph($r('sys.symbol.arrow_down_to_line')).fontSize(23).fontColor([Color.White]);
+        }.width(46).height(46).borderRadius(23).clip(true)
+          .attributeModifier(new HeaderButtonMaterial(false, tint))
+          .enabled(canSave && !this.savingImage).accessibilityText(this.tr('保存到相册'))
+          .onClick(save);
+      }.width(46).height(46);
+    }.width('100%').height(54).padding({ left: 15, right: 15 }).alignItems(VerticalAlign.Center);
   }
 
   @Builder
@@ -3362,22 +3510,108 @@ struct Index {
           this.imageViewportHeight = Number(area.height);
           this.updateImageGlassTint();
         });
-      Row({ space: 10 }) {
-        if (this.imageFeedback.length > 0) {
-          Text(this.imageFeedback).fontColor(Color.White).fontSize(14);
-        }
-        Stack() {
-          Circle({ width: 46, height: 46 }).fill(this.imageGlassTint).hitTestBehavior(HitTestMode.None);
-          Button({ type: ButtonType.Circle }) {
-            SymbolGlyph($r('sys.symbol.arrow_down_to_line')).fontSize(23).fontColor([Color.White]);
-          }.width(46).height(46).borderRadius(23)
-            .border({ width: '1px', color: '#80FFFFFF' })
-            .attributeModifier(new ImageDownloadMaterial(this.imageGlassTint))
-            .enabled(!this.savingImage).accessibilityText(this.tr('保存到相册'))
-            .onClick(() => { void this.saveImage(); });
-        }.width(46).height(46);
-      }.margin({ top: this.topInset() + 12, right: 15 });
+      Column() {
+        this.titleBar(() => { this.mediaViewerControls(() => { void this.saveImage(); }, true, this.imageGlassTint); }, 54);
+      }.width('100%').height(54).margin({ top: this.topInset() + 8 })
+        .hitTestBehavior(HitTestMode.Transparent);
     }.width('100%').height('100%').backgroundColor(Color.Black).clip(true)
+      .expandSafeArea([SafeAreaType.SYSTEM], [SafeAreaEdge.TOP, SafeAreaEdge.BOTTOM]);
+  }
+
+  private toggleVideoPlayback(): void {
+    if (this.videoPlaying) {
+      this.videoController.pause();
+    } else {
+      if (this.videoDuration > 0 && this.videoPosition >= this.videoDuration) {
+        this.videoController.setCurrentTime(0, SeekMode.Accurate);
+      }
+      this.videoController.start();
+    }
+  }
+
+  @Builder
+  private videoPlaybackControls() {
+    Column({ space: 9 }) {
+      Slider({ value: Math.min(this.videoPosition, this.videoDuration), min: 0,
+        max: Math.max(1, this.videoDuration), step: 1, style: SliderStyle.OutSet })
+        .width('100%').height(34).trackThickness(4).trackColor('#455056')
+        .selectedColor(Color.White).blockColor(Color.White).blockSize({ width: 17, height: 17 })
+        .enabled(this.videoPrepared && this.videoDuration > 0)
+        .onChange((value: number, mode: SliderChangeMode) => {
+          this.videoPosition = value;
+          this.videoScrubbing = mode === SliderChangeMode.Begin || mode === SliderChangeMode.Moving;
+          if (!this.videoScrubbing) {
+            this.videoController.setCurrentTime(value, SeekMode.Accurate);
+          }
+        });
+      Row() {
+        Text(this.durationLabel(this.videoPosition)).fontColor('#DDE4E8').fontSize(14);
+        Blank();
+        Button({ type: ButtonType.Circle }) {
+          SymbolGlyph(this.videoPlaying ? $r('sys.symbol.pause_fill') : $r('sys.symbol.play_fill'))
+            .fontSize(24).fontColor([Color.White]);
+        }.width(50).height(50).backgroundColor('#253039').border({ width: '1px', color: '#55626A' })
+          .enabled(this.videoPrepared).accessibilityText(this.videoPlaying ? this.tr('暂停') : this.tr('播放'))
+          .onClick(() => this.toggleVideoPlayback());
+        Blank();
+        Text(this.durationLabel(this.videoDuration)).fontColor('#DDE4E8').fontSize(14);
+      }.width('100%').alignItems(VerticalAlign.Center);
+    }.width('100%').padding({ left: 24, right: 24, top: 10, bottom: 13 }).backgroundColor('#101416');
+  }
+
+  @Builder
+  private videoViewer(message: ChatMessage) {
+    Column() {
+      this.titleBar(() => {
+        this.mediaViewerControls(() => { void this.saveToGallery(message.videoPath, true); },
+          Boolean(message.videoPath), '#66A0A9AF', true);
+      }, 54);
+      Stack() {
+        if (message.videoPath && this.videoState !== 'failed') {
+          Video({ src: fileUri.getUriFromPath(message.videoPath), controller: this.videoController })
+            .width('100%').height('100%').objectFit(ImageFit.Contain).autoPlay(true).controls(false)
+            .onPrepared((info: PreparedInfo) => {
+              this.videoDuration = info.duration > 0 ? info.duration : message.videoSeconds;
+              this.videoPrepared = true;
+            })
+            .onStart(() => { this.videoPlaying = true; })
+            .onPause(() => { this.videoPlaying = false; })
+            .onFinish(() => {
+              this.videoPlaying = false;
+              this.videoPosition = this.videoDuration;
+            })
+            .onUpdate((info: PlaybackInfo) => {
+              if (!this.videoScrubbing) {
+                this.videoPosition = info.time;
+              }
+            })
+            .onError(() => {
+              this.videoPrepared = false;
+              this.videoState = 'failed';
+            });
+        } else {
+          Column({ space: 12 }) {
+            if (message.videoPoster) {
+              Image(fileUri.getUriFromPath(message.videoPoster)).width(220).height(152).objectFit(ImageFit.Contain).borderRadius(10);
+            }
+            if (this.videoState !== 'failed') {
+              LoadingProgress().width(26).height(26).color(Color.White);
+            }
+            Text(this.videoState === 'failed' ? this.tr('无法加载视频，请重试。') :
+              this.videoState === 'history' ? this.tr('正在从 iPhone 获取视频…') : this.tr('正在加载视频…'))
+              .fontSize(15).fontColor(Color.White).textAlign(TextAlign.Center);
+            if (this.videoState === 'failed') {
+              Button(this.tr('重试')).enabled(this.status === 'online' || Boolean(message.videoPath))
+                .onClick(() => this.retryVideo(message));
+            }
+          }.width('100%').height('100%').padding(20).justifyContent(FlexAlign.Center);
+        }
+      }.width('100%').layoutWeight(1);
+      if (message.videoPath && this.videoState !== 'failed') {
+        this.videoPlaybackControls();
+      }
+    }.width('100%').height('100%').backgroundColor(Color.Black)
+      .padding({ top: this.topInset(), bottom: this.bottomInset() })
       .expandSafeArea([SafeAreaType.SYSTEM], [SafeAreaEdge.TOP, SafeAreaEdge.BOTTOM]);
   }
 
@@ -3399,6 +3633,8 @@ struct Index {
       }
       if (this.isImage(row.message)) {
         this.photoBubble(row.message);
+      } else if (this.isVideo(row.message)) {
+        this.videoBubble(row.message);
       } else if (this.compactMessage(row.message)) {
         Row({ space: 7 }) {
           this.bubbleText(row.message);
@@ -3409,8 +3645,8 @@ struct Index {
         Row() { this.bubbleMetadata(row.message); }.alignSelf(ItemAlign.End);
       }
     }.alignItems(HorizontalAlign.Start)
-      .padding(this.isImage(row.message) ? 0 : { top: 6, left: 10, right: 10, bottom: 5 })
-      .backgroundColor(this.isImage(row.message) ? Color.Transparent : this.bubbleFill(row.message.outgoing))
+      .padding((this.isImage(row.message) || this.isVideo(row.message)) ? 0 : { top: 6, left: 10, right: 10, bottom: 5 })
+      .backgroundColor((this.isImage(row.message) || this.isVideo(row.message)) ? Color.Transparent : this.bubbleFill(row.message.outgoing))
       .borderRadius({
         topLeft: row.tailed && !row.message.outgoing ? 2 : BUBBLE_RADIUS,
         topRight: row.tailed && row.message.outgoing ? 2 : BUBBLE_RADIUS,
@@ -3458,7 +3694,7 @@ struct Index {
                     }
                   }
                   Column() {
-                    if (this.isImage(row.message)) {
+                    if (this.isImage(row.message) || this.isVideo(row.message)) {
                       this.messageBubble(row);
                     } else {
                       Column() { this.messageBubble(row); }
@@ -3479,7 +3715,8 @@ struct Index {
             }
           }, (row: MessageRow): string =>
             JSON.stringify([row.message.id, row.message.outgoing, row.message.author, row.day,
-              row.tailed, row.message.delivery, row.message.sender, row.message.groupDelivered, row.message.groupRead, row.message.reaction, row.message.editedAt, row.message.hasImage, row.message.imagePath]));
+              row.tailed, row.message.delivery, row.message.sender, row.message.groupDelivered, row.message.groupRead, row.message.reaction, row.message.editedAt, row.message.hasImage, row.message.imagePath,
+              row.message.hasVideo, row.message.videoPoster, row.message.videoPath, row.message.videoSeconds]));
         }.width('100%').height('100%').padding({ left: 13, right: 13 })
           .contentStartOffset(66 + this.topInset()).contentEndOffset(this.chatInputInset + this.chatBottomInset() + 10)
           .cachedCount(7)
@@ -3679,6 +3916,8 @@ struct Index {
           }
           if (this.viewingImage.length > 0) {
             this.imageViewer();
+          } else if (this.viewingVideo !== null) {
+            this.videoViewer(this.viewingVideo);
           }
         }.layoutWeight(1).width('100%');
       } else if (this.openingLocal) {

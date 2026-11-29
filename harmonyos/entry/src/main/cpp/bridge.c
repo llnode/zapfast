@@ -1,6 +1,7 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <stdlib.h>
 #include <string.h>
 #include <napi/native_api.h>
 
@@ -91,21 +92,31 @@ static napi_value send_reply(napi_env env, napi_callback_info info)
 
 static napi_value send_attachment(napi_env env, napi_callback_info info)
 {
+    // The structured payload can include a video thumbnail in addition to a caption.
+    const size_t max_payload_bytes = 128 * 1024;
     size_t argc = 3;
     napi_value argv[3];
     char chat[256];
-    char payload[8192];
+    size_t payload_length = 0;
     void *bytes = NULL;
     size_t length = 0;
     napi_typedarray_type type;
     if (napi_get_cb_info(env, info, &argc, argv, NULL, NULL) != napi_ok || argc != 3 ||
         !read_string(env, argv[0], chat, sizeof(chat)) ||
-        !read_string(env, argv[1], payload, sizeof(payload)) ||
+        napi_get_value_string_utf8(env, argv[1], NULL, 0, &payload_length) != napi_ok ||
+        payload_length == 0 || payload_length > max_payload_bytes ||
         napi_get_typedarray_info(env, argv[2], &type, &length, &bytes, NULL, NULL) != napi_ok ||
         type != napi_uint8_array) {
         return boolean(env, false);
     }
-    return boolean(env, wa_send_attachment(chat, payload, bytes, length));
+    char *payload = malloc(payload_length + 1);
+    if (payload == NULL) {
+        return boolean(env, false);
+    }
+    bool accepted = read_string(env, argv[1], payload, payload_length + 1) &&
+        wa_send_attachment(chat, payload, bytes, length);
+    free(payload);
+    return boolean(env, accepted);
 }
 
 static napi_value send_photo(napi_env env, napi_callback_info info)
