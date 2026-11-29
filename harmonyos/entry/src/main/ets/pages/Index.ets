@@ -18,6 +18,7 @@ import { MessageLinkPart, messageLinkParts, youtubePlayback, youtubePreviews } f
 import { messageClock, messageDay, displayMessageDate } from '../service/MessageTime';
 import { prepareVideo } from '../service/VideoPreparation';
 import { ChatLocationCard, SharedLocation } from '../service/ChatLocationCard';
+import { chatNotifications, NOTIFICATION_TARGET, NotificationTarget } from '../service/ChatNotifications';
 
 const PAPER = $r('app.color.app_paper');
 const IMMERSIVE_MATERIAL_API = 26;
@@ -369,6 +370,7 @@ interface ChatRow {
 @Entry
 @Component
 struct Index {
+  @StorageLink(NOTIFICATION_TARGET) @Watch('openNotificationChat') private notificationTarget: string = '';
   @State private status: string = 'idle';
   @State private qr: string = '';
   @State private code: string = '';
@@ -641,6 +643,7 @@ struct Index {
     this.accountName = snapshot.accountName;
     this.accountPhone = snapshot.accountPhone;
     this.accountLid = snapshot.accountLid;
+    chatNotifications.setView(this.accountPhone || this.accountLid, this.selected, this.tr('收到新消息'));
     this.loadCachedAvatars();
     this.activeGroup = snapshot.groupInfo?.id === this.selected ? snapshot.groupInfo : null;
     if (this.showingInfo && this.selected.endsWith('@g.us')) {
@@ -758,6 +761,7 @@ struct Index {
     if (this.selected.length > 0) {
       this.title = this.chats.find((item: ChatRow): boolean => item.id === this.selected)?.title ?? this.title;
     }
+    this.openNotificationChat();
     if (snapshot.view === this.selected) {
       this.historyStatus = snapshot.historyStatus;
       this.moreLocal = snapshot.moreLocal;
@@ -809,7 +813,7 @@ struct Index {
   }
 
   private isMessageActionPanel(): boolean {
-    return this.panel === 'message-forward' || this.panel === 'message-delete' || this.panel === 'reaction-picker';
+    return this.panel === 'message-forward' || this.panel === 'reaction-picker';
   }
 
   private isSheetPanel(): boolean {
@@ -1284,6 +1288,32 @@ struct Index {
     }
   }
 
+  private openNotificationChat(): void {
+    if (!this.notificationTarget || (!this.accountPhone && !this.accountLid)) {
+      return;
+    }
+    const target = JSON.parse(this.notificationTarget) as NotificationTarget;
+    if (target.account !== this.accountPhone && target.account !== this.accountLid) {
+      this.notificationTarget = '';
+      return;
+    }
+    const chat = this.chats.find((entry: ChatRow): boolean => entry.id === target.chat);
+    if (chat !== undefined) {
+      this.notificationTarget = '';
+      this.panel = '';
+      this.openChat(chat);
+    }
+  }
+
+  private async configureNotifications(): Promise<void> {
+    try {
+      const context = this.getUIContext().getHostContext() as common.UIAbilityContext;
+      await chatNotifications.configure(context);
+    } catch (_) {
+      // The user can dismiss the system authorization dialog.
+    }
+  }
+
   private openChat(chat: ChatRow): void {
     if (this.photoPath.length > 0 && this.photoChat.length === 0) {
       this.photoChat = chat.id;
@@ -1295,6 +1325,7 @@ struct Index {
     this.requestedOnGesture = false;
     this.showLatest = false;
     this.selected = chat.id;
+    chatNotifications.setView(this.accountPhone || this.accountLid, this.selected, this.tr('收到新消息'));
     this.title = chat.title;
     this.updateMessages([]);
     this.draft = this.drafts.get(chat.id) ?? '';
@@ -1348,6 +1379,7 @@ struct Index {
     this.showLatest = false;
     this.drafts.set(this.selected, this.draft);
     this.selected = '';
+    chatNotifications.setView(this.accountPhone || this.accountLid, '', this.tr('收到新消息'));
     this.updateMessages([]);
     this.feedback = '';
     native.loadChat('', false);
@@ -2311,6 +2343,8 @@ struct Index {
             Divider().color(LINE).margin({ left: 47 });
             this.menuRow($r('sys.symbol.link'), this.tr('设备关联'), () => { this.panel = 'devices'; });
             Divider().color(LINE).margin({ left: 47 });
+            this.menuRow($r('sys.symbol.bell'), this.tr('系统通知'), () => { void this.configureNotifications(); });
+            Divider().color(LINE).margin({ left: 47 });
             this.menuRow($r('sys.symbol.paintpalette'), this.tr('外观'), () => this.tapAppearance());
             Divider().color(LINE).margin({ left: 47 });
             this.menuRow($r('sys.symbol.translate'), this.tr('语言'), () => { this.feedback = ''; this.panel = 'language'; });
@@ -2918,11 +2952,8 @@ struct Index {
       }
       MenuItem({ content: this.tr('删除'), symbolStartIcon: new SymbolGlyphModifier($r('sys.symbol.trash')) })
         .contentFontColor('#DF4B55').onClick(() => {
-          if (this.isImage(message) || this.isVideo(message)) {
-            this.requestMessageAction('message-delete', message);
-          } else {
-            this.openMessageAction('message-delete', message);
-          }
+          this.dismissBubbleMenu();
+          this.requestMessageAction('message-delete', message);
         });
       MenuItem({ content: this.tr('更多'), symbolStartIcon: new SymbolGlyphModifier($r('sys.symbol.ellipsis_circle')) })
         .onClick(() => { this.receiptInfo = message; });
@@ -2933,7 +2964,7 @@ struct Index {
   private messageActionSheet() {
     Column({ space: 12 }) {
       if (this.messageActionTarget !== null) {
-        Text(this.panel === 'message-forward' ? this.tr('转发消息') : this.panel === 'reaction-picker' ? this.tr('选择回应') : this.tr('删除消息'))
+        Text(this.panel === 'message-forward' ? this.tr('转发消息') : this.tr('选择回应'))
           .fontSize(22).fontWeight(FontWeight.Bold).fontColor(INK);
         if (this.panel === 'message-forward') {
           TextInput({ placeholder: this.tr('搜索接收会话'), text: this.forwardingSearch }).height(42).borderRadius(21)
@@ -2954,22 +2985,12 @@ struct Index {
                 this.requestMessageAction('message-forward', this.messageActionTarget, this.forwardingTo.id);
               }
             });
-        } else if (this.panel === 'reaction-picker') {
+        } else {
           this.emojiPicker((emoji: string) => {
             if (this.messageActionTarget !== null) {
               this.chooseReaction(this.messageActionTarget, emoji);
             }
           });
-        } else {
-          Text(this.localizeMediaPreview(this.messageActionTarget.text)).fontSize(16).fontColor(MUTED).maxLines(3)
-            .textOverflow({ overflow: TextOverflow.Ellipsis });
-          Button(this.tr('为我删除')).height(42).fontColor('#DF4B55').backgroundColor(PAPER)
-            .enabled(this.messageActionState !== 'loading' && this.status === 'online')
-            .onClick(() => {
-              if (this.messageActionTarget !== null) {
-                this.requestMessageAction('message-delete', this.messageActionTarget);
-              }
-            });
         }
         if (this.messageActionState === 'loading' || this.messageActionState === 'failed') {
           Text(this.messageActionState === 'loading' ? this.tr('正在处理') : this.tr('操作未确认，请稍后重试'))

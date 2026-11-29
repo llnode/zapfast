@@ -15,6 +15,7 @@ extern bool wa_send_attachment(const char *chat, const char *payload, const uint
 extern bool wa_send_photo(const char *chat, const char *text, const uint8_t *image, size_t length, const char *reply);
 extern bool wa_send_reply(const char *chat, const char *text, const char *reply);
 extern bool wa_send(const char *chat, const char *message);
+extern char *wa_notifications(const char *reading);
 extern char *wa_snapshot(uint32_t revision);
 extern void wa_free(char *value);
 
@@ -205,6 +206,22 @@ static napi_value snapshot(napi_env env, napi_callback_info info)
     return result;
 }
 
+static napi_value notifications(napi_env env, napi_callback_info info)
+{
+    size_t argc = 1;
+    napi_value argv[1];
+    char reading[256];
+    if (napi_get_cb_info(env, info, &argc, argv, NULL, NULL) != napi_ok || argc != 1 ||
+        !read_string(env, argv[0], reading, sizeof(reading))) {
+        return NULL;
+    }
+    char *json = wa_notifications(reading);
+    napi_value result = NULL;
+    napi_create_string_utf8(env, json == NULL ? "" : json, NAPI_AUTO_LENGTH, &result);
+    wa_free(json);
+    return result;
+}
+
 static napi_value initialize(napi_env env, napi_value exports)
 {
     const napi_property_descriptor methods[] = {
@@ -218,6 +235,7 @@ static napi_value initialize(napi_env env, napi_value exports)
         { "loadAvatar", NULL, load_avatar, NULL, NULL, NULL, napi_default, NULL },
         { "loadChat", NULL, load_chat, NULL, NULL, NULL, napi_default, NULL },
         { "send", NULL, send_text, NULL, NULL, NULL, napi_default, NULL },
+        { "notifications", NULL, notifications, NULL, NULL, NULL, napi_default, NULL },
         { "snapshot", NULL, snapshot, NULL, NULL, NULL, napi_default, NULL },
     };
     if (napi_define_properties(env, exports, sizeof(methods) / sizeof(methods[0]), methods) != napi_ok) {

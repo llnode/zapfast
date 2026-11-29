@@ -263,7 +263,10 @@ impl RecentArchive {
             })
     }
 
-    pub(super) fn store(&mut self, history: CachedHistory) -> Result<(), ArchiveError> {
+    pub(super) fn store(
+        &mut self,
+        history: CachedHistory,
+    ) -> Result<Vec<(String, i64)>, ArchiveError> {
         self.connection
             .transaction(|connection| Self::write(connection, history))
     }
@@ -271,7 +274,8 @@ impl RecentArchive {
     fn write(
         connection: &mut SqliteConnection,
         history: CachedHistory,
-    ) -> Result<(), ArchiveError> {
+    ) -> Result<Vec<(String, i64)>, ArchiveError> {
+        let mut incoming = Vec::new();
         for group in history.groups {
             let payload = Zeroizing::new(serde_json::to_vec(&group)?);
             diesel::sql_query(
@@ -466,7 +470,7 @@ impl RecentArchive {
                 .execute(connection)?;
             }
             if inserted > 0 && history.count_new_incoming && !message.outgoing {
-                diesel::sql_query(
+                let updated = diesel::sql_query(
                     "INSERT INTO whatsaqq_unread VALUES (?, 1, ?)
                      ON CONFLICT (chat) DO UPDATE SET count = count + 1, changed_at = excluded.changed_at
                      WHERE excluded.changed_at >= changed_at",
@@ -474,9 +478,12 @@ impl RecentArchive {
                 .bind::<Text, _>(&message.chat)
                 .bind::<BigInt, _>(message.timestamp)
                 .execute(connection)?;
+                if updated > 0 {
+                    incoming.push((message.chat, message.timestamp));
+                }
             }
         }
-        Ok(())
+        Ok(incoming)
     }
 
     pub(super) fn delivery(
@@ -1609,15 +1616,27 @@ mod tests {
         let path = dir.path().join("session.db");
         let key = key_pragma(&[42; 32]);
         let mut archive = RecentArchive::open(path.to_str().unwrap(), &key).unwrap();
-        for index in [1, 2, 2] {
-            archive
+        for (index, fresh) in [(1, true), (2, true), (2, false)] {
+            let incoming = archive
                 .store(CachedHistory {
                     messages: vec![message("fixture", index)],
                     count_new_incoming: true,
                     ..CachedHistory::default()
                 })
                 .unwrap();
+            if fresh {
+                assert_eq!(incoming, vec![("fixture".into(), index)]);
+            } else {
+                assert!(incoming.is_empty());
+            }
         }
+        let not_realtime = archive
+            .store(CachedHistory {
+                messages: vec![message("history", 1)],
+                ..CachedHistory::default()
+            })
+            .unwrap();
+        assert!(not_realtime.is_empty());
         assert_eq!(archive.chats().unwrap()[0].unread, 2);
         archive
             .read_through(&["fixture".into()], &["unknown".into()])

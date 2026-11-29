@@ -1,9 +1,32 @@
-import { Configuration, ConfigurationConstant, UIAbility } from '@kit.AbilityKit';
+import { Configuration, ConfigurationConstant, UIAbility, Want } from '@kit.AbilityKit';
 import { window } from '@kit.ArkUI';
 import { hilog } from '@kit.PerformanceAnalysisKit';
+import { chatNotifications, NOTIFICATION_TARGET } from '../service/ChatNotifications';
 
 export default class EntryAbility extends UIAbility {
   private mainWindow: window.Window | undefined;
+
+  onCreate(want: Want): void {
+    AppStorage.setOrCreate(NOTIFICATION_TARGET, '');
+    chatNotifications.start(this.context);
+    chatNotifications.acceptWant(want);
+  }
+
+  onNewWant(want: Want): void {
+    chatNotifications.acceptWant(want);
+  }
+
+  onForeground(): void {
+    chatNotifications.setForeground(true);
+  }
+
+  onBackground(): void {
+    chatNotifications.setForeground(false);
+  }
+
+  onDestroy(): void {
+    chatNotifications.stop();
+  }
 
   onConfigurationUpdate(config: Configuration): void {
     if (config.colorMode !== undefined) {

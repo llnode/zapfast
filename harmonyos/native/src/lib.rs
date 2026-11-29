@@ -12,7 +12,7 @@ use recent::{
 };
 use serde::{Deserialize, Serialize};
 use shell::{Call, ChatList, ShellSnapshot};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::ffi::{CStr, CString, c_char};
 use std::fmt::Write;
 use std::path::Path;
@@ -182,7 +182,16 @@ struct GroupMember {
     admin: bool,
 }
 
+#[derive(Serialize)]
+struct ChatNotification {
+    chat: String,
+    account: String,
+    timestamp: i64,
+}
+
 struct Core {
+    reading_chat: String,
+    notifications: VecDeque<ChatNotification>,
     snapshot: Snapshot,
     sender: Option<mpsc::Sender<Command>>,
     page_size: i64,
@@ -255,6 +264,8 @@ impl Core {
                 group_info_failed: false,
                 shell: ShellSnapshot::new(),
             },
+            reading_chat: String::new(),
+            notifications: VecDeque::new(),
             sender: None,
             page_size: PAGE_SIZE,
             pending_history: BTreeMap::new(),
@@ -593,8 +604,37 @@ async fn record_history(
             }
         }
         let includes_calls = !batch.calls.is_empty();
-        let result = archive.store(batch).and_then(|()| {
+        let result = archive.store(batch).and_then(|incoming| {
             let chats = archive.chats()?;
+            if !incoming.is_empty() {
+                let mut core = CORE.lock().expect("session state");
+                let account = if core.snapshot.account_phone.is_empty() {
+                    core.snapshot.account_lid.clone()
+                } else {
+                    core.snapshot.account_phone.clone()
+                };
+                let cutoff = now() - 60;
+                if core.snapshot.status == "online" && !account.is_empty() {
+                    for (chat, timestamp) in incoming {
+                        if timestamp >= cutoff
+                            && chat != core.reading_chat
+                            && chats.iter().any(|entry| {
+                                entry.id == chat && entry.archived == 0 && entry.unread > 0
+                            })
+                        {
+                            core.notifications.retain(|event| event.chat != chat);
+                            if core.notifications.len() >= 64 {
+                                core.notifications.pop_front();
+                            }
+                            core.notifications.push_back(ChatNotification {
+                                chat,
+                                account: account.clone(),
+                                timestamp,
+                            });
+                        }
+                    }
+                }
+            }
             let calls = if includes_calls {
                 Some(archive.calls()?)
             } else {
@@ -2618,7 +2658,7 @@ async fn run(
                     ..Message::default()
                 };
                 let count_new_incoming =
-                    CORE.lock().expect("session state").snapshot.view != message.chat;
+                    CORE.lock().expect("session state").reading_chat != message.chat;
                 record_history(
                     archive,
                     CachedHistory {
@@ -2903,6 +2943,7 @@ pub unsafe extern "C" fn wa_start(
                 .and_then(|runtime| runtime.block_on(run(&directory, key, phone, receiver)));
             let mut core = CORE.lock().expect("session state");
             core.sender = None;
+            core.notifications.clear();
             core.pending_history.clear();
             core.prefetched_chats.clear();
             core.background_history.clear();
@@ -3257,6 +3298,33 @@ pub extern "C" fn wa_stop() -> bool {
     core.snapshot.set_status("stopping");
     core.snapshot.revision = core.snapshot.revision.wrapping_add(1);
     true
+}
+
+/// Update the actively viewed chat and return queued notifications as an owned JSON string.
+///
+/// # Safety
+/// `reading` must be null or point to a live NUL-terminated UTF-8 string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn wa_notifications(reading: *const c_char) -> *mut c_char {
+    if reading.is_null() {
+        return std::ptr::null_mut();
+    }
+    // SAFETY: the bridge keeps this buffer alive for the synchronous call.
+    let Ok(reading) = unsafe { CStr::from_ptr(reading) }.to_str() else {
+        return std::ptr::null_mut();
+    };
+    let mut core = CORE.lock().expect("session state");
+    if core.reading_chat != reading {
+        reading.clone_into(&mut core.reading_chat);
+    }
+    if core.notifications.is_empty() {
+        return std::ptr::null_mut();
+    }
+    let queued = std::mem::take(&mut core.notifications);
+    serde_json::to_string(&queued)
+        .ok()
+        .and_then(|json| CString::new(json).ok())
+        .map_or(std::ptr::null_mut(), CString::into_raw)
 }
 
 /// Return a changed snapshot. The caller owns the string until `wa_free`.
